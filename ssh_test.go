@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/juburr/cnsa"
+	"github.com/juburr/cnsa/v2"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -392,4 +392,23 @@ func TestSSHSigner(t *testing.T) {
 	wantErr(t, "RSA 2048", err, "2048 bits")
 	_, err = cnsa.Transitional.SSHSigner(nil)
 	wantErr(t, "nil", err, "no SSH signer")
+}
+
+func TestCheckSSHPublicKeyRSAParameters(t *testing.T) {
+	for _, tt := range rsaParameterTests {
+		t.Run(tt.name, func(t *testing.T) {
+			key, err := ssh.NewPublicKey(rsaPublicKey(tt.bits, tt.e))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = cnsa.Transitional.CheckSSHPublicKey(key)
+			if tt.want == "" {
+				if err != nil {
+					t.Fatalf("got %v, want no error", err)
+				}
+				return
+			}
+			wantErr(t, "CheckSSHPublicKey", err, tt.want)
+		})
+	}
 }

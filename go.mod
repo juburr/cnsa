@@ -1,4 +1,4 @@
-module github.com/juburr/cnsa
+module github.com/juburr/cnsa/v2
 
 go 1.27.0
 

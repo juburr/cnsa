@@ -16,7 +16,7 @@ cfg, err := cnsa.Transitional.TLSConfig(&tls.Config{
 
 There are two profiles. `cnsa.Transitional`, above, prefers the quantum-resistant CNSA 2.0 algorithms and still accepts CNSA 1.0. `cnsa.PostQuantum` accepts CNSA 2.0 only. [Profiles](#profiles) compares them.
 
-Everything fails closed. A configuration is refused at startup if FIPS 140-3 mode is off, if your own certificate or host key does not meet the profile, or if the settings you passed in would leave a peer unauthenticated.
+Everything fails closed. A configuration is refused at startup if FIPS 140-3 mode is off, if your own certificate or host key does not meet the profile, or if the settings you passed in would accept a certificate without verifying it. Whether a TLS server asks its clients for a certificate at all remains your decision; see [TLS](#tls).
 
 > [!IMPORTANT]
 > This package does not make a system CNSA compliant on its own. It can only restrict what the Go standard library lets a caller restrict, and one gap matters in particular: **Go cannot disable `TLS_AES_128_GCM_SHA256` in TLS 1.3**, and two Go programs talking to each other always negotiate it. Read [Known limitations](#known-limitations) before you rely on it.
@@ -27,7 +27,7 @@ Everything fails closed. A configuration is refused at startup if FIPS 140-3 mod
 - FIPS 140-3 mode, enabled as described under [Enabling FIPS 140-3 mode](#enabling-fips-140-3-mode).
 
 ```sh
-go get github.com/juburr/cnsa
+go get github.com/juburr/cnsa/v2
 ```
 
 ## Profiles
@@ -40,7 +40,7 @@ A `cnsa.Profile` selects which algorithms are acceptable. The zero value is not 
 | TLS version | 1.3 | 1.3 |
 | TLS key exchange | ML-KEM-1024, P-384 + ML-KEM-1024 hybrid, ECDH P-384 | ML-KEM-1024 |
 | TLS leaf certificate key | ML-DSA-87 or ECDSA P-384 | ML-DSA-87 |
-| TLS authority key | ML-DSA-87, ECDSA P-384, or RSA of 3072 bits or more | ML-DSA-87 |
+| TLS authority key | ML-DSA-87, ECDSA P-384, or RSA of 3072 or 4096 bits | ML-DSA-87 |
 | TLS certificate signatures | ML-DSA-87, or SHA-384 with ECDSA, RSA or RSA-PSS | ML-DSA-87 |
 | SSH | Supported, see [SSH](#ssh) | Not available |
 
@@ -95,7 +95,7 @@ if err != nil {
 client := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg}}
 ```
 
-For mutual TLS, set `ClientAuth` and `ClientCAs` on the server and `Certificates` on the client, as usual.
+A server does not authenticate its clients unless you ask for it. For mutual TLS, set `ClientAuth` to `tls.RequireAndVerifyClientCert` and `ClientCAs` on the server, and `Certificates` on the client, as usual. With `tls.VerifyClientCertIfGiven`, a client that presents no certificate is still let in.
 
 `PostQuantum` is used the same way, with an ML-DSA-87 certificate:
 
@@ -115,9 +115,9 @@ The returned configuration:
 - **Negotiates TLS 1.3 only.**
 - **Offers only the key exchange groups of the profile.**
 - **Checks the peer's certificate chain.** Every certificate in the chain must have an acceptable key, and every certificate except the trust anchor must be signed with an acceptable algorithm. When several chains are valid, as with cross-signed authorities, one chain that meets the profile is enough. The check also covers client certificates.
-- **Checks your own certificates** when the configuration is created, and certificates returned by `GetCertificate` and `GetClientCertificate` when they are used. A configuration returned by `GetConfigForClient` is restricted in the same way.
+- **Checks your own certificates**, those in `Certificates` and in the deprecated `NameToCertificate`, when the configuration is created, and keeps its own copy of them. Certificates returned by `GetCertificate` and `GetClientCertificate` are checked when they are used. A configuration returned by `GetConfigForClient` is restricted in the same way.
 - **Disables session tickets and resumption.** `crypto/tls` encrypts the tickets it issues with AES-128.
-- **Refuses** `InsecureSkipVerify` and the `ClientAuth` modes that accept a client certificate without verifying it.
+- **Refuses** `InsecureSkipVerify` and the `ClientAuth` modes that accept a client certificate without verifying it. It does not turn client authentication on.
 
 Your own `VerifyConnection` and `VerifyPeerCertificate` callbacks are kept and run in addition to these checks. Every other field is left as you set it.
 
@@ -131,8 +131,8 @@ Only the `Transitional` profile is available for SSH, because `golang.org/x/cryp
 | --- | --- |
 | Key exchange | `ecdh-sha2-nistp384` |
 | Cipher | `aes256-gcm@openssh.com` |
-| Host keys and user keys | `ssh-mldsa-87`, `ecdsa-sha2-nistp384`, or RSA of 3072 bits or more with `rsa-sha2-512` |
-| User authentication | Public key only |
+| Host keys and user keys | `ssh-mldsa-87`, `ecdsa-sha2-nistp384`, or RSA of 3072 or 4096 bits with `rsa-sha2-512` |
+| User authentication accepted by a server | Public key only |
 
 ```go
 // Server
@@ -154,6 +154,8 @@ if err != nil {
 }
 cfg, err := cnsa.Transitional.SSHClientConfig("alice", knownHosts, ssh.PublicKeys(signer))
 ```
+
+`SSHClientConfig` restricts the transport and the host key, and uses the authentication methods you pass as they are. Pass keys through `SSHSigner` first, as above. RFC 9212 permits passwords as well, and no other method.
 
 The host key callback is required and is only called for host keys that meet the profile. The CNSA profiles for SSH do not allow trusting a host key on first use, so pass a callback that really verifies the key, such as one from `golang.org/x/crypto/ssh/knownhosts`.
 
@@ -188,7 +190,7 @@ Earlier versions offered `WithRejectAES128`, which closed the connection after a
 ### Other gaps
 
 - **Key exchange preference.** `crypto/tls` ignores the order of the configured groups. Between two `Transitional` peers it picks the P-384 + ML-KEM-1024 hybrid, where the CNSA 2.0 profile for TLS asks for pure ML-KEM-1024 first. `PostQuantum` offers pure ML-KEM-1024 only, which Go does not enable by default, so the peer has to enable it explicitly or use this package.
-- **RSA leaf certificates are refused in TLS**, even at 3072 bits or more. TLS 1.3 lets the signer of an RSA handshake signature choose the hash, and `crypto/tls` neither lets the verifier require SHA-384 nor reports which hash the peer used. RSA keys remain acceptable for certificate authorities under `Transitional`, where the hash is part of the certificate and is checked.
+- **RSA leaf certificates are refused in TLS**, whatever their size. TLS 1.3 lets the signer of an RSA handshake signature choose the hash, and `crypto/tls` neither lets the verifier require SHA-384 nor reports which hash the peer used. RSA keys remain acceptable for certificate authorities under `Transitional`, where the hash is part of the certificate and is checked.
 - **Certificate revocation is not checked.** `crypto/tls` does not check CRLs or OCSP, and neither does this package.
 - **SSH has no post-quantum key exchange.** `golang.org/x/crypto/ssh` does not implement `mlkem1024-sha384`. Its ML-DSA support follows an Internet-Draft and may not interoperate with other implementations yet.
 - **SSH certificates are not supported.** Only plain public keys are accepted for hosts and users.
@@ -259,11 +261,17 @@ $ ssh -p 2222 -i id_ecdsa demo@localhost
 Hello, demo.
 ```
 
-## Upgrading from v1.0.0
+## Upgrading from v1
 
-The API was redesigned around profiles, and Go 1.27 is now required.
+The API was redesigned around profiles, and Go 1.27 is now required. Because the changes are not compatible, this is major version 2 of the module, and the import path ends in `/v2`:
 
-| v1.0.0 | Now |
+```go
+import "github.com/juburr/cnsa/v2"
+```
+
+The package is still named `cnsa`.
+
+| v1 | v2 |
 | --- | --- |
 | `NewTLSConfig(options...)` | `cnsa.Transitional.TLSConfig(base)` |
 | `WithX509KeyPair` | `tls.LoadX509KeyPair`, then `Certificates` on the base configuration |
@@ -280,6 +288,7 @@ Behavior also changed:
 
 - TLS now offers ML-KEM-1024 key exchange and accepts ML-DSA-87 certificates.
 - TLS no longer accepts RSA leaf certificates.
+- RSA keys must be 3072 or 4096 bits, the two sizes of RFC 9151 and RFC 9212, with an odd public exponent above 65536. Any size from 3072 bits up was accepted before.
 - TLS accepts a peer when one of its valid chains meets the profile, instead of requiring every chain to.
 - SSH offers `hmac-sha2-512` MACs in place of `hmac-sha2-384`, which is not an SSH algorithm and was silently ignored. No MAC is negotiated either way, because the only cipher is AES-GCM.
 

@@ -4,7 +4,6 @@
 package main
 
 import (
-	"crypto"
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
@@ -63,23 +62,52 @@ func main() {
 		log.Fatalf("creating the server certificate: %v", err)
 	}
 
-	writePEM(filepath.Join(*dir, "ca.crt"), "CERTIFICATE", caDER, 0o644)
-	writePEM(filepath.Join(*dir, "server.crt"), "CERTIFICATE", serverDER, 0o644)
-	writePEM(filepath.Join(*dir, "server.key"), "PRIVATE KEY", marshalKey(serverKey), 0o600)
-}
-
-func marshalKey(key crypto.PrivateKey) []byte {
-	der, err := x509.MarshalPKCS8PrivateKey(key)
+	serverKeyDER, err := x509.MarshalPKCS8PrivateKey(serverKey)
 	if err != nil {
 		log.Fatalf("encoding the server key: %v", err)
 	}
-	return der
+
+	files := []struct {
+		name, blockType string
+		der             []byte
+		mode            os.FileMode
+	}{
+		{"ca.crt", "CERTIFICATE", caDER, 0o644},
+		{"server.crt", "CERTIFICATE", serverDER, 0o644},
+		{"server.key", "PRIVATE KEY", serverKeyDER, 0o600},
+	}
+	for _, f := range files {
+		file := filepath.Join(*dir, f.name)
+		if err := writePEM(file, f.blockType, f.der, f.mode); err != nil {
+			log.Fatalf("writing %s: %v", file, err)
+		}
+		log.Printf("wrote %s", file)
+	}
 }
 
-func writePEM(file, blockType string, der []byte, mode os.FileMode) {
-	data := pem.EncodeToMemory(&pem.Block{Type: blockType, Bytes: der})
-	if err := os.WriteFile(file, data, mode); err != nil {
-		log.Fatal(err)
+// writePEM replaces file with a PEM block. It writes to a new file that only
+// the owner can read and then renames it into place. Writing to an existing
+// file would keep that file's permissions, so a private key could end up
+// readable by others, and would follow a symbolic link left at that name.
+func writePEM(file, blockType string, der []byte, mode os.FileMode) (err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(file), "."+filepath.Base(file)+".*")
+	if err != nil {
+		return err
 	}
-	log.Printf("wrote %s", file)
+	defer func() {
+		if err != nil {
+			tmp.Close()
+			os.Remove(tmp.Name())
+		}
+	}()
+	if err := pem.Encode(tmp, &pem.Block{Type: blockType, Bytes: der}); err != nil {
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), file)
 }

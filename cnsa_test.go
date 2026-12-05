@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/juburr/cnsa"
+	"github.com/juburr/cnsa/v2"
 )
 
 func TestMain(m *testing.M) {

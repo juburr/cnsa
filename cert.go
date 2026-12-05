@@ -1,6 +1,7 @@
 package cnsa
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/mldsa"
@@ -11,8 +12,20 @@ import (
 	"fmt"
 )
 
-// minRSABits is the smallest RSA modulus that CNSA 1.0 permits.
-const minRSABits = 3072
+// checkRSAPublicKey reports whether an RSA public key has the parameters that
+// the CNSA 1.0 profiles permit. CNSA itself sets a minimum modulus of 3072
+// bits, but RFC 9151 and RFC 9212 support exactly two sizes, and RFC 9212
+// forbids accepting a signature from any other. The bounds on the exponent
+// are those of RFC 8603; an int cannot reach its upper bound of 2^256.
+func checkRSAPublicKey(pub *rsa.PublicKey) error {
+	if bits := pub.N.BitLen(); bits != 3072 && bits != 4096 {
+		return fmt.Errorf("RSA modulus is %d bits, not 3072 or 4096", bits)
+	}
+	if pub.E <= 1<<16 || pub.E%2 == 0 {
+		return fmt.Errorf("RSA public exponent is %d, not an odd number greater than 65536", pub.E)
+	}
+	return nil
+}
 
 // CheckChain reports whether a verified certificate chain meets the profile.
 //
@@ -53,8 +66,11 @@ func (p Profile) CheckTLSCertificate(cert *tls.Certificate) error {
 		return errors.New("cnsa: no certificate")
 	}
 	for i, der := range cert.Certificate {
+		// crypto/tls sends the encoded certificates, so those are what
+		// must be checked. Leaf is a cache that the caller filled in, and
+		// it is only trusted when it matches.
 		c := cert.Leaf
-		if i > 0 || c == nil {
+		if i > 0 || c == nil || !bytes.Equal(c.Raw, der) {
 			var err error
 			if c, err = x509.ParseCertificate(der); err != nil {
 				return fmt.Errorf("cnsa: parsing certificate %d of the chain: %w", i, err)
@@ -98,8 +114,8 @@ func (p Profile) checkPublicKey(cert *x509.Certificate, leaf bool) error {
 			// SHA-384 nor reports which hash the peer used.
 			return certErrorf(cert, "RSA public key in a leaf certificate: crypto/tls cannot require SHA-384 in the handshake signature; use ECDSA P-384 or ML-DSA-87")
 		}
-		if bits := pub.N.BitLen(); bits < minRSABits {
-			return certErrorf(cert, "RSA public key is %d bits, less than %d", bits, minRSABits)
+		if err := checkRSAPublicKey(pub); err != nil {
+			return certErrorf(cert, "%v", err)
 		}
 		return nil
 	default:

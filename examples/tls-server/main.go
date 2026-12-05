@@ -15,7 +15,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/juburr/cnsa"
+	"github.com/juburr/cnsa/v2"
 )
 
 func main() {

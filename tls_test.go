@@ -1,17 +1,19 @@
 package cnsa_test
 
 import (
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/juburr/cnsa"
+	"github.com/juburr/cnsa/v2"
 )
 
 // result is the outcome of one side of a handshake.
@@ -769,4 +771,164 @@ func TestCheckTLSCertificate(t *testing.T) {
 
 	wantErr(t, "nil", cnsa.Transitional.CheckTLSCertificate(nil), "no certificate")
 	wantErr(t, "garbage", cnsa.Transitional.CheckTLSCertificate(&tls.Certificate{Certificate: [][]byte{{1, 2, 3}}}), "parsing certificate 0")
+}
+
+// TestTLSCertificateLeafMismatch checks that the encoded certificate is what
+// gets checked when the cached Leaf describes a different one.
+func TestTLSCertificateLeafMismatch(t *testing.T) {
+	root := newRoot(t, p384, 0)
+	good := root.leaf(t, p384, 0)
+	weak := root.leaf(t, p384, x509.ECDSAWithSHA256)
+	weak.Leaf = good.Leaf
+
+	const want = "signed with ECDSA-SHA256"
+	wantErr(t, "CheckTLSCertificate", cnsa.Transitional.CheckTLSCertificate(&weak), want)
+
+	_, err := cnsa.Transitional.TLSConfig(&tls.Config{Certificates: []tls.Certificate{weak}})
+	wantErr(t, "TLSConfig", err, want)
+
+	server := mustTLS(t, cnsa.Transitional, &tls.Config{
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &weak, nil },
+	})
+	srv, _ := handshake(t, server, &tls.Config{RootCAs: root.pool(), ServerName: serverName})
+	wantErr(t, "server handshake", srv.err, want)
+}
+
+// TestTLSNameToCertificate covers the deprecated field that crypto/tls still
+// selects certificates from by server name.
+func TestTLSNameToCertificate(t *testing.T) {
+	root := newRoot(t, p384, 0)
+	first, second, named := root.leaf(t, p384, 0), root.leaf(t, p384, 0), root.leaf(t, p384, 0)
+	weak := root.leaf(t, p256, 0)
+	certs := []tls.Certificate{first, second} // the map is only used with more than one
+
+	_, err := cnsa.Transitional.TLSConfig(&tls.Config{
+		Certificates:      certs,
+		NameToCertificate: map[string]*tls.Certificate{serverName: &weak},
+	})
+	wantErr(t, "P-256 entry", err, `not P-384 (NameToCertificate["cnsa.test"])`)
+
+	_, err = cnsa.Transitional.TLSConfig(&tls.Config{
+		Certificates:      certs,
+		NameToCertificate: map[string]*tls.Certificate{serverName: nil},
+	})
+	wantErr(t, "nil entry", err, "no certificate")
+
+	// A compliant entry is still the one that is served for its name.
+	server := mustTLS(t, cnsa.Transitional, &tls.Config{
+		Certificates:      certs,
+		NameToCertificate: map[string]*tls.Certificate{serverName: &named, "alias.test": &named},
+	})
+	if server.NameToCertificate[serverName] != server.NameToCertificate["alias.test"] {
+		t.Error("two names for one certificate no longer share it")
+	}
+	_, cli := handshake(t, server, &tls.Config{RootCAs: root.pool(), ServerName: serverName})
+	if cli.err != nil {
+		t.Fatalf("handshake failed: %v", cli.err)
+	}
+	if !cli.state.PeerCertificates[0].Equal(named.Leaf) {
+		t.Error("the server did not present the certificate registered for the name")
+	}
+}
+
+// TestTLSConfigOwnsCertificates checks that changing the certificates of base
+// after the fact cannot put an unchecked certificate into the result.
+func TestTLSConfigOwnsCertificates(t *testing.T) {
+	root := newRoot(t, p384, 0)
+	weak := root.leaf(t, p256, 0)
+	client := &tls.Config{RootCAs: root.pool(), ServerName: serverName}
+
+	served := func(t *testing.T, server *tls.Config) *x509.Certificate {
+		t.Helper()
+		_, cli := handshake(t, server, client)
+		if cli.err != nil {
+			t.Fatalf("handshake failed: %v", cli.err)
+		}
+		return cli.state.PeerCertificates[0]
+	}
+
+	t.Run("Certificates", func(t *testing.T) {
+		good := root.leaf(t, p384, 0)
+		want := good.Leaf
+		base := &tls.Config{Certificates: []tls.Certificate{good}}
+		server := mustTLS(t, cnsa.Transitional, base)
+
+		base.Certificates[0] = weak
+		if got := served(t, server); !got.Equal(want) {
+			t.Errorf("the server presented %v after base changed", got.PublicKeyAlgorithm)
+		}
+	})
+
+	t.Run("encoded chain", func(t *testing.T) {
+		good := root.leaf(t, p384, 0)
+		want := good.Leaf
+		base := &tls.Config{Certificates: []tls.Certificate{good}}
+		server := mustTLS(t, cnsa.Transitional, base)
+
+		base.Certificates[0].Certificate[0] = weak.Certificate[0]
+		if got := served(t, server); !got.Equal(want) {
+			t.Error("the server presented a different certificate after base changed")
+		}
+	})
+
+	t.Run("NameToCertificate", func(t *testing.T) {
+		first, second, named := root.leaf(t, p384, 0), root.leaf(t, p384, 0), root.leaf(t, p384, 0)
+		want := named.Leaf
+		base := &tls.Config{
+			Certificates:      []tls.Certificate{first, second},
+			NameToCertificate: map[string]*tls.Certificate{serverName: &named},
+		}
+		server := mustTLS(t, cnsa.Transitional, base)
+
+		named = weak                               // the certificate the map points to
+		base.NameToCertificate[serverName] = &weak // and the map itself
+		if got := served(t, server); !got.Equal(want) {
+			t.Error("the server presented a different certificate after base changed")
+		}
+	})
+}
+
+// rsaPublicKey returns an RSA public key with a modulus of the given size and
+// no known private key.
+func rsaPublicKey(bits, e int) *rsa.PublicKey {
+	n := big.NewInt(1)
+	n.SetBit(n, bits-1, 1)
+	return &rsa.PublicKey{N: n, E: e}
+}
+
+var rsaParameterTests = []struct {
+	name string
+	bits int
+	e    int
+	want string // empty if the key is acceptable
+}{
+	{"3072 bits", 3072, 65537, ""},
+	{"4096 bits", 4096, 65537, ""},
+	{"largest exponent that fits", 3072, 1<<31 - 1, ""},
+	{"2048 bits", 2048, 65537, "RSA modulus is 2048 bits, not 3072 or 4096"},
+	{"3584 bits", 3584, 65537, "RSA modulus is 3584 bits, not 3072 or 4096"},
+	{"8192 bits", 8192, 65537, "RSA modulus is 8192 bits, not 3072 or 4096"},
+	{"exponent 3", 3072, 3, "RSA public exponent is 3"},
+	{"exponent 65535", 3072, 65535, "RSA public exponent is 65535"},
+	{"even exponent", 3072, 65538, "RSA public exponent is 65538"},
+}
+
+func TestCheckChainRSAParameters(t *testing.T) {
+	root := newRoot(t, p384, 0)
+	leaf := root.leaf(t, p384, 0)
+	for _, tt := range rsaParameterTests {
+		t.Run(tt.name, func(t *testing.T) {
+			// CheckChain inspects certificates without verifying them, so an
+			// authority certificate for a key nobody holds is enough.
+			authority, _ := issue(t, caTemplate("rsa"), root.cert, rsaPublicKey(tt.bits, tt.e), root.key, 0)
+			err := cnsa.Transitional.CheckChain([]*x509.Certificate{leaf.Leaf, authority, root.cert})
+			if tt.want == "" {
+				if err != nil {
+					t.Fatalf("got %v, want no error", err)
+				}
+				return
+			}
+			wantErr(t, "CheckChain", err, tt.want)
+		})
+	}
 }

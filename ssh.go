@@ -54,7 +54,7 @@ func sshKeyAlgorithms() []string {
 }
 
 // CheckSSHPublicKey reports whether an SSH public key meets the profile: an
-// ML-DSA-87 key, an ECDSA key on P-384, or an RSA key of at least 3072 bits.
+// ML-DSA-87 key, an ECDSA key on P-384, or an RSA key of 3072 or 4096 bits.
 // SSH certificates are not supported.
 func (p Profile) CheckSSHPublicKey(key ssh.PublicKey) error {
 	if err := p.checkSSH(); err != nil {
@@ -80,8 +80,8 @@ func (p Profile) CheckSSHPublicKey(key ssh.PublicKey) error {
 			return fmt.Errorf("cnsa: SSH ECDSA public key is on curve %s, not P-384", pub.Curve.Params().Name)
 		}
 	case *rsa.PublicKey:
-		if bits := pub.N.BitLen(); bits < minRSABits {
-			return fmt.Errorf("cnsa: SSH RSA public key is %d bits, less than %d", bits, minRSABits)
+		if err := checkRSAPublicKey(pub); err != nil {
+			return fmt.Errorf("cnsa: SSH public key: %w", err)
 		}
 	default:
 		return fmt.Errorf("cnsa: SSH public key of type %s is not a CNSA algorithm", key.Type())
@@ -161,8 +161,11 @@ func (p Profile) SSHServerConfig(hostKeys []ssh.Signer, authorize func(ssh.ConnM
 // not allow trusting a host key on first use, so do not pass
 // [ssh.InsecureIgnoreHostKey].
 //
-// Pass client keys through [Profile.SSHSigner] before turning them into an
-// authentication method with [ssh.PublicKeys].
+// The authentication methods are used as given: the profile restricts the
+// transport and the host key, not how the user authenticates. Pass client
+// keys through [Profile.SSHSigner] before turning them into an
+// authentication method with [ssh.PublicKeys]. RFC 9212 also permits
+// passwords and no other method.
 func (p Profile) SSHClientConfig(user string, verifyHostKey ssh.HostKeyCallback, auth ...ssh.AuthMethod) (*ssh.ClientConfig, error) {
 	if err := p.checkSSH(); err != nil {
 		return nil, err

@@ -17,7 +17,7 @@ import (
 	"net"
 	"os"
 
-	"github.com/juburr/cnsa"
+	"github.com/juburr/cnsa/v2"
 	"golang.org/x/crypto/ssh"
 )
 

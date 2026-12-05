@@ -1,7 +1,9 @@
 package cnsa
 
 import (
+	"bytes"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 )
@@ -20,16 +22,21 @@ import (
 //   - disables session tickets and resumption, because crypto/tls encrypts
 //     the tickets it issues with AES-128.
 //
-// TLSConfig returns an error if base cannot meet the profile: if one of its
-// certificates fails [Profile.CheckTLSCertificate], if InsecureSkipVerify is
-// set, or if ClientAuth asks for a client certificate without verifying it.
-// Certificates supplied later by GetCertificate or GetClientCertificate are
-// checked when they are used, and a configuration returned by
-// GetConfigForClient is restricted in the same way as base.
+// TLSConfig returns an error if base cannot meet the profile: if a certificate
+// in Certificates or NameToCertificate fails [Profile.CheckTLSCertificate], if
+// InsecureSkipVerify is set, or if ClientAuth asks for a client certificate
+// without verifying it. Certificates supplied later by GetCertificate or
+// GetClientCertificate are checked when they are used, and a configuration
+// returned by GetConfigForClient is restricted in the same way as base.
 //
-// Every other field of base is preserved, including VerifyPeerCertificate and
-// VerifyConnection, which run in addition to the checks above. Changing the
-// fields listed above on the returned configuration undoes the profile.
+// A server only authenticates its clients if base asks for it: set ClientAuth
+// to [tls.RequireAndVerifyClientCert] to require a client certificate.
+//
+// The result has its own copy of the certificates, so later changes to those
+// of base do not affect it. Every other field of base is preserved, including
+// VerifyPeerCertificate and VerifyConnection, which run in addition to the
+// checks above. Changing the fields listed above on the returned
+// configuration undoes the profile.
 //
 // TLSConfig cannot remove TLS_AES_128_GCM_SHA256 from the cipher suites that
 // crypto/tls negotiates; see the package documentation.
@@ -54,10 +61,35 @@ func (p Profile) TLSConfig(base *tls.Config) (*tls.Config, error) {
 	default:
 		return nil, fmt.Errorf("cnsa: ClientAuth is %v, which accepts client certificates without verifying them", cfg.ClientAuth)
 	}
+
+	// Clone shares the certificates with base. Copy them, so that a later
+	// change to base cannot put an unchecked certificate into the result.
+	// NameToCertificate is deprecated, but crypto/tls still selects from it
+	// by server name, and its entries need not be in Certificates.
+	certs := make([]tls.Certificate, len(cfg.Certificates))
 	for i := range cfg.Certificates {
-		if err := p.CheckTLSCertificate(&cfg.Certificates[i]); err != nil {
+		cert, err := p.copyCertificate(&cfg.Certificates[i])
+		if err != nil {
 			return nil, fmt.Errorf("%w (Certificates[%d])", err, i)
 		}
+		certs[i] = *cert
+	}
+	cfg.Certificates = certs
+	if cfg.NameToCertificate != nil {
+		byName := make(map[string]*tls.Certificate, len(cfg.NameToCertificate))
+		copies := make(map[*tls.Certificate]*tls.Certificate)
+		for name, orig := range cfg.NameToCertificate {
+			cert, ok := copies[orig]
+			if !ok {
+				var err error
+				if cert, err = p.copyCertificate(orig); err != nil {
+					return nil, fmt.Errorf("%w (NameToCertificate[%q])", err, name)
+				}
+				copies[orig] = cert
+			}
+			byName[name] = cert
+		}
+		cfg.NameToCertificate = byName
 	}
 
 	cfg.MinVersion = tls.VersionTLS13
@@ -111,6 +143,30 @@ func (p Profile) TLSConfig(base *tls.Config) (*tls.Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// copyCertificate returns a copy of cert that shares no certificate data with
+// it, after checking that the copy meets the profile.
+func (p Profile) copyCertificate(cert *tls.Certificate) (*tls.Certificate, error) {
+	if cert == nil || len(cert.Certificate) == 0 {
+		return nil, errors.New("cnsa: no certificate")
+	}
+	c := *cert
+	c.Certificate = make([][]byte, len(cert.Certificate))
+	for i, der := range cert.Certificate {
+		c.Certificate[i] = bytes.Clone(der)
+	}
+	// Parse the leaf again instead of keeping the caller's, which can be
+	// out of date and which the caller can still change.
+	leaf, err := x509.ParseCertificate(c.Certificate[0])
+	if err != nil {
+		return nil, fmt.Errorf("cnsa: parsing certificate 0 of the chain: %w", err)
+	}
+	c.Leaf = leaf
+	if err := p.CheckTLSCertificate(&c); err != nil {
+		return nil, err
+	}
+	return &c, nil
 }
 
 // tlsGroups returns the key exchange groups of the profile. crypto/tls
