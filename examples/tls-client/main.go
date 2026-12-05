@@ -25,7 +25,13 @@ import (
 func main() {
 	url := flag.String("url", "https://localhost:8443/", "URL to fetch")
 	caFile := flag.String("ca", "ca.crt", "PEM file with the certificate authorities to trust")
+	profileName := flag.String("profile", "transitional", "transitional or post-quantum")
 	flag.Parse()
+
+	profile, err := parseProfile(*profileName)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	pem, err := os.ReadFile(*caFile)
 	if err != nil {
@@ -36,7 +42,7 @@ func main() {
 		log.Fatalf("no certificates found in %s", *caFile)
 	}
 
-	cfg, err := cnsa.Transitional.TLSConfig(&tls.Config{RootCAs: roots})
+	cfg, err := profile.TLSConfig(&tls.Config{RootCAs: roots})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -55,5 +61,17 @@ func main() {
 		tls.VersionName(resp.TLS.Version), tls.CipherSuiteName(resp.TLS.CipherSuite), resp.TLS.CurveID)
 	if _, err := io.Copy(os.Stdout, resp.Body); err != nil {
 		log.Fatal(err)
+	}
+}
+
+// parseProfile maps the -profile flag to a profile.
+func parseProfile(name string) (cnsa.Profile, error) {
+	switch name {
+	case "transitional":
+		return cnsa.Transitional, nil
+	case "post-quantum":
+		return cnsa.PostQuantum, nil
+	default:
+		return 0, fmt.Errorf("unknown profile %q: use transitional or post-quantum", name)
 	}
 }

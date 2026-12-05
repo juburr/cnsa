@@ -27,6 +27,23 @@ func ExampleProfile_TLSConfig_server() {
 	log.Fatal(srv.ListenAndServeTLS("", ""))
 }
 
+// The PostQuantum profile needs an ML-DSA-87 certificate chain and a peer
+// that offers ML-KEM-1024.
+func ExampleProfile_TLSConfig_postQuantum() {
+	cert, err := tls.LoadX509KeyPair("mldsa87.crt", "mldsa87.key")
+	if err != nil {
+		log.Fatal(err)
+	}
+	cfg, err := cnsa.PostQuantum.TLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{cert},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv := &http.Server{Addr: ":8443", TLSConfig: cfg}
+	log.Fatal(srv.ListenAndServeTLS("", ""))
+}
+
 func ExampleProfile_TLSConfig_client() {
 	pem, err := os.ReadFile("ca.crt")
 	if err != nil {

@@ -14,6 +14,8 @@ cfg, err := cnsa.Transitional.TLSConfig(&tls.Config{
 })
 ```
 
+There are two profiles. `cnsa.Transitional`, above, prefers the quantum-resistant CNSA 2.0 algorithms and still accepts CNSA 1.0. `cnsa.PostQuantum` accepts CNSA 2.0 only. [Profiles](#profiles) compares them.
+
 Everything fails closed. A configuration is refused at startup if FIPS 140-3 mode is off, if your own certificate or host key does not meet the profile, or if the settings you passed in would leave a peer unauthenticated.
 
 > [!IMPORTANT]
@@ -42,7 +44,27 @@ A `cnsa.Profile` selects which algorithms are acceptable. The zero value is not 
 | TLS certificate signatures | ML-DSA-87, or SHA-384 with ECDSA, RSA or RSA-PSS | ML-DSA-87 |
 | SSH | Supported, see [SSH](#ssh) | Not available |
 
-Use `Transitional` while your peers and certificate authorities are still migrating. Two `Transitional` peers already negotiate a post-quantum key exchange with each other; the profile only falls back to ECDH P-384 for a peer that offers nothing better.
+### Choosing a profile
+
+**Use `Transitional`** while your peers or certificate authorities are still migrating. It is the only profile that works with ECDSA P-384 certificates, with peers that have no ML-KEM, and with SSH. Two `Transitional` peers already negotiate a post-quantum key exchange with each other; the profile only falls back to ECDH P-384 for a peer that offers nothing better.
+
+**Use `PostQuantum`** when a connection must not fall back to a CNSA 1.0 algorithm. It needs all of the following, and refuses to start or to connect otherwise:
+
+- **An ML-DSA-87 certificate chain** on every side that presents a certificate: the leaf, every intermediate and the trust anchor.
+- **A peer that offers pure ML-KEM-1024.** Go does not enable it by default, so a Go peer has to use this package or list `tls.MLKEM1024` in `CurvePreferences`. OpenSSL 3.0 does not implement it.
+- **Version v1.26.0 or later of the Go Cryptographic Module**, because v1.0.0 has no ML-DSA.
+
+The two profiles interoperate in one direction only. A `Transitional` peer accepts a `PostQuantum` peer, since ML-KEM-1024 and ML-DSA-87 are in both. A `PostQuantum` peer rejects a `Transitional` peer that presents an ECDSA or RSA chain.
+
+A profile is an ordinary value, so a program can choose it from its own configuration and move to `PostQuantum` without a code change:
+
+```go
+profile := cnsa.Transitional
+if os.Getenv("TLS_PROFILE") == "post-quantum" {
+	profile = cnsa.PostQuantum
+}
+cfg, err := profile.TLSConfig(base)
+```
 
 ## TLS
 
@@ -74,6 +96,19 @@ client := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg}}
 ```
 
 For mutual TLS, set `ClientAuth` and `ClientCAs` on the server and `Certificates` on the client, as usual.
+
+`PostQuantum` is used the same way, with an ML-DSA-87 certificate:
+
+```go
+cfg, err := cnsa.PostQuantum.TLSConfig(&tls.Config{
+	Certificates: []tls.Certificate{mldsaCert},
+})
+if err != nil {
+	// For example: certificate "CN=localhost": ECDSA public key is not
+	// allowed by the PostQuantum profile, which requires ML-DSA-87
+	log.Fatal(err)
+}
+```
 
 The returned configuration:
 
@@ -177,7 +212,7 @@ Earlier versions offered `WithRejectAES128`, which closed the connection after a
 
 ## Examples
 
-[`examples/`](examples) holds a TLS server, a TLS client and an SSH server. To try the TLS pair, create a P-384 certificate authority and a server certificate:
+[`examples/`](examples) holds a TLS server, a TLS client, an SSH server and a generator for ML-DSA-87 test certificates. To try the TLS pair, create a P-384 certificate authority and a server certificate:
 
 ```sh
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 -nodes -days 30 \
@@ -197,6 +232,21 @@ TLS 1.3, TLS_AES_128_GCM_SHA256, key exchange SecP384r1MLKEM1024
 ```
 
 The cipher suite in that output is the limitation described above. `-sha384` matters in the commands: OpenSSL signs with SHA-256 by default, and the package refuses such a certificate.
+
+To try the `PostQuantum` profile, replace the certificates with an ML-DSA-87 chain and pass `-profile post-quantum` to both programs. `examples/mldsa-certs` writes `ca.crt`, `server.crt` and `server.key` to the current directory, overwriting the files above:
+
+```console
+$ go run ./examples/mldsa-certs
+$ go run ./examples/tls-server -profile post-quantum
+$ go run ./examples/tls-client -profile post-quantum
+TLS 1.3, TLS_AES_128_GCM_SHA256, key exchange MLKEM1024
+```
+
+A `Transitional` client can also reach that server. A `PostQuantum` client refuses a server that presents the P-384 chain from the first walk-through:
+
+```
+cnsa: certificate "CN=localhost": ECDSA public key is not allowed by the PostQuantum profile, which requires ML-DSA-87
+```
 
 For the SSH server:
 

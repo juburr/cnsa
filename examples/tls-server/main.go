@@ -22,7 +22,13 @@ func main() {
 	addr := flag.String("addr", "localhost:8443", "address to listen on")
 	certFile := flag.String("cert", "server.crt", "PEM file with the server certificate and its intermediates")
 	keyFile := flag.String("key", "server.key", "PEM file with the server private key")
+	profileName := flag.String("profile", "transitional", "transitional or post-quantum")
 	flag.Parse()
+
+	profile, err := parseProfile(*profileName)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	cert, err := tls.LoadX509KeyPair(*certFile, *keyFile)
 	if err != nil {
@@ -31,7 +37,7 @@ func main() {
 
 	// TLSConfig fails here, at startup, if the certificate does not meet the
 	// profile or if FIPS 140-3 mode is off.
-	cfg, err := cnsa.Transitional.TLSConfig(&tls.Config{
+	cfg, err := profile.TLSConfig(&tls.Config{
 		Certificates: []tls.Certificate{cert},
 	})
 	if err != nil {
@@ -50,6 +56,18 @@ func main() {
 		TLSConfig:         cfg,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	log.Printf("listening on https://%s", *addr)
+	log.Printf("listening on https://%s with the %v profile", *addr, profile)
 	log.Fatal(srv.ListenAndServeTLS("", ""))
+}
+
+// parseProfile maps the -profile flag to a profile.
+func parseProfile(name string) (cnsa.Profile, error) {
+	switch name {
+	case "transitional":
+		return cnsa.Transitional, nil
+	case "post-quantum":
+		return cnsa.PostQuantum, nil
+	default:
+		return 0, fmt.Errorf("unknown profile %q: use transitional or post-quantum", name)
+	}
 }
