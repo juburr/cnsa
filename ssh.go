@@ -3,358 +3,187 @@ package cnsa
 import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
-	"crypto/fips140"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"errors"
 	"fmt"
-	"io"
 	"net"
-	"os"
+	"slices"
 
 	"golang.org/x/crypto/ssh"
 )
 
-// CNSA 2.0 SSH Algorithm Requirements Summary:
-// KEX: ECDH P-384 (ecdh-sha2-nistp384)
-// Ciphers: AES-256 GCM (aes256-gcm@openssh.com)
-// MACs: HMAC-SHA-384 (hmac-sha2-384)
-// Host Keys / Public Key Auth: ECDSA P-384 (ecdsa-sha2-nistp384) or RSA >= 3072 bits
-// Signatures: SHA-384 based (e.g., ecdsa-sha2-nistp384, rsa-sha2-512 as SSH standard alternative)
+// The SSH settings follow RFC 9212, the CNSA 1.0 profile for SSH, and add the
+// ML-DSA-87 public key algorithm of CNSA 2.0. The CNSA 2.0 key exchange,
+// mlkem1024-sha384, is not implemented by golang.org/x/crypto/ssh, which is
+// why only the Transitional profile is available for SSH.
 
-// ValidateSSHPublicKey checks if an ssh.PublicKey meets CNSA 2.0 requirements
-// for key type and size/curve (ECDSA P-384 or RSA >= 3072 bits).
-func ValidateSSHPublicKey(key ssh.PublicKey) error {
-	if key == nil {
-		return errors.New("public key is nil")
+// checkSSH reports whether the profile can be used for SSH.
+func (p Profile) checkSSH() error {
+	if err := p.check(); err != nil {
+		return err
 	}
-
-	// Standard keys implement ssh.CryptoPublicKey.
-	cryptoPubKey, ok := key.(ssh.CryptoPublicKey)
-	if !ok {
-		// Fallback parsing for rare cases or custom key types.
-		parsedKey, err := ssh.ParsePublicKey(key.Marshal())
-		if err != nil {
-			return fmt.Errorf("failed to parse public key type %s for validation: %w", key.Type(), err)
-		}
-		var okAssert bool
-		cryptoPubKey, okAssert = parsedKey.(ssh.CryptoPublicKey)
-		if !okAssert {
-			// This should be extremely rare if parsing succeeded.
-			return fmt.Errorf("parsed key type %s does not expose crypto.PublicKey", parsedKey.Type())
-		}
-	}
-
-	actualKey := cryptoPubKey.CryptoPublicKey()
-	switch pub := actualKey.(type) {
-	case *rsa.PublicKey:
-		bits := pub.N.BitLen()
-		if bits < 3072 {
-			return fmt.Errorf("RSA key size (%d bits) is less than CNSA required 3072 bits (key type: %s)", bits, key.Type())
-		}
-	case *ecdsa.PublicKey:
-		if pub.Curve != elliptic.P384() {
-			return fmt.Errorf("ECDSA key curve (%s) is not P-384 as required by CNSA (key type: %s)", pub.Curve.Params().Name, key.Type())
-		}
-	default:
-		// This case covers key types not explicitly allowed by CNSA (e.g., Ed25519, DSA).
-		return fmt.Errorf("unsupported public key type %T for CNSA validation (key type: %s)", actualKey, key.Type())
+	if p == PostQuantum {
+		return fmt.Errorf("cnsa: the %v profile requires the mlkem1024-sha384 key exchange, which golang.org/x/crypto/ssh does not implement: %w", p, errors.ErrUnsupported)
 	}
 	return nil
 }
 
-// LoadPrivateHostKeyFromFile loads a private key (PEM format) from the specified file,
-// validates its public component against CNSA 2.0 requirements using ValidateSSHPublicKey,
-// and returns an ssh.Signer.
-func LoadPrivateHostKeyFromFile(keyFile string) (ssh.Signer, error) {
-	pemBytes, err := os.ReadFile(keyFile)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read host key file %q: %w", keyFile, err)
+// sshTransport returns the key exchange, cipher and MAC settings.
+func sshTransport() ssh.Config {
+	return ssh.Config{
+		KeyExchanges: []string{ssh.KeyExchangeECDHP384},
+		Ciphers:      []string{ssh.CipherAES256GCM},
+		// AES-GCM authenticates packets itself, so no MAC is ever
+		// negotiated with the only cipher above. The list is set anyway,
+		// because an empty one selects the package defaults.
+		MACs: []string{ssh.HMACSHA512ETM, ssh.HMACSHA512},
 	}
-
-	signer, err := ssh.ParsePrivateKey(pemBytes)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse private key from %q: %w", keyFile, err)
-	}
-
-	// Validate the public key component before returning the signer.
-	if err := ValidateSSHPublicKey(signer.PublicKey()); err != nil {
-		return nil, fmt.Errorf("host key from %q is not CNSA compliant: %w", keyFile, err)
-	}
-
-	return signer, nil
 }
 
-// sshServerOption defines the functional option type for configuring an ssh.ServerConfig.
-type sshServerOption func(*ssh.ServerConfig) error
+// sshKeyAlgorithms returns the public key algorithms accepted for host keys
+// and for user authentication, most preferred first.
+func sshKeyAlgorithms() []string {
+	algos := []string{ssh.KeyAlgoMLDSA87, ssh.KeyAlgoECDSA384, ssh.KeyAlgoRSASHA512}
+	// ML-DSA is missing from builds against v1.0.0 of the Go Cryptographic
+	// Module.
+	supported := ssh.SupportedAlgorithms().HostKeys
+	return slices.DeleteFunc(algos, func(algo string) bool {
+		return !slices.Contains(supported, algo)
+	})
+}
 
-// WithHostKeyFile returns an sshServerOption that loads a host key from the given file path
-// and adds it to the server config using the AddHostKey method.
-// The key is validated for CNSA 2.0 compliance before being added.
-func WithHostKeyFile(keyFile string) sshServerOption {
-	return func(cfg *ssh.ServerConfig) error {
-		signer, err := LoadPrivateHostKeyFromFile(keyFile)
-		if err != nil {
-			// Error includes context about the key file and compliance failure.
-			return err
+// CheckSSHPublicKey reports whether an SSH public key meets the profile: an
+// ML-DSA-87 key, an ECDSA key on P-384, or an RSA key of at least 3072 bits.
+// SSH certificates are not supported.
+func (p Profile) CheckSSHPublicKey(key ssh.PublicKey) error {
+	if err := p.checkSSH(); err != nil {
+		return err
+	}
+	if key == nil {
+		return errors.New("cnsa: no SSH public key")
+	}
+	if _, ok := key.(*ssh.Certificate); ok {
+		return fmt.Errorf("cnsa: SSH certificates (%s) are not supported", key.Type())
+	}
+	cpk, ok := key.(ssh.CryptoPublicKey)
+	if !ok {
+		return fmt.Errorf("cnsa: SSH public key of type %s is not a CNSA algorithm", key.Type())
+	}
+	switch pub := cpk.CryptoPublicKey().(type) {
+	case *mldsa.PublicKey:
+		if pub.Parameters() != mldsa.MLDSA87() {
+			return fmt.Errorf("cnsa: SSH public key is %v, not ML-DSA-87", pub.Parameters())
 		}
-		cfg.AddHostKey(signer)
-		return nil
-	}
-}
-
-// WithCNSAPublicKeyAuth returns an sshServerOption that configures the PublicKeyCallback.
-// The callback first validates the presented public key against CNSA 2.0 requirements.
-// If compliant, it delegates to the provided `authorizedKeysCallback` to determine
-// if the key is authorized for the user.
-// If `authorizedKeysCallback` is nil, this option effectively disables public key auth
-// unless the default behavior (accepting any compliant key) is explicitly desired (NOT RECOMMENDED).
-func WithCNSAPublicKeyAuth(authorizedKeysCallback func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error)) sshServerOption {
-	return func(cfg *ssh.ServerConfig) error {
-		cfg.PublicKeyCallback = func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-			// Step 1: Validate the key's algorithm and size/curve per CNSA.
-			if err := ValidateSSHPublicKey(key); err != nil {
-				// Key does not meet CNSA crypto requirements. Reject immediately.
-				// Log details if necessary: conn.User(), key.Type(), err
-				return nil, fmt.Errorf("public key offered by user %q (type: %s) is not CNSA compliant: %w", conn.User(), key.Type(), err)
-			}
-
-			// Step 2: Check if the key is authorized for this user.
-			if authorizedKeysCallback != nil {
-				// Delegate to the actual authorization check (e.g., authorized_keys lookup).
-				return authorizedKeysCallback(conn, key)
-			}
-
-			// If no authorization callback was provided, reject the key.
-			// Allowing any CNSA-compliant key without authorization is insecure.
-			return nil, errors.New("public key authentication is configured but no authorization callback was provided")
+	case *ecdsa.PublicKey:
+		if pub.Curve != elliptic.P384() {
+			return fmt.Errorf("cnsa: SSH ECDSA public key is on curve %s, not P-384", pub.Curve.Params().Name)
 		}
-		return nil
+	case *rsa.PublicKey:
+		if bits := pub.N.BitLen(); bits < minRSABits {
+			return fmt.Errorf("cnsa: SSH RSA public key is %d bits, less than %d", bits, minRSABits)
+		}
+	default:
+		return fmt.Errorf("cnsa: SSH public key of type %s is not a CNSA algorithm", key.Type())
 	}
+	return nil
 }
 
-// NewSSHServerConfig returns an ssh.ServerConfig configured with cryptographic algorithms
-// adhering to CNSA 2.0 classical baseline requirements.
-// Requires Go's FIPS 140-3 mode to be enabled (`GODEBUG=fips140=only`).
+// SSHSigner checks that the public key of signer meets the profile and
+// returns a signer that only produces signatures the profile allows. Use it
+// for client keys before passing them to [ssh.PublicKeys]; host keys given to
+// [Profile.SSHServerConfig] go through it automatically.
+func (p Profile) SSHSigner(signer ssh.Signer) (ssh.Signer, error) {
+	if signer == nil {
+		return nil, errors.New("cnsa: no SSH signer")
+	}
+	if err := p.CheckSSHPublicKey(signer.PublicKey()); err != nil {
+		return nil, err
+	}
+	if signer.PublicKey().Type() != ssh.KeyAlgoRSA {
+		return signer, nil
+	}
+	// An RSA key can sign with SHA-1, SHA-256 or SHA-512. Pin it to SHA-512.
+	as, ok := signer.(ssh.AlgorithmSigner)
+	if !ok {
+		return nil, errors.New("cnsa: the RSA signer cannot be restricted to rsa-sha2-512 because it does not implement ssh.AlgorithmSigner")
+	}
+	return ssh.NewSignerWithAlgorithms(as, []string{ssh.KeyAlgoRSASHA512})
+}
+
+// SSHServerConfig returns a server configuration restricted to the profile.
 //
-// Defaults:
-//   - KEX: ecdh-sha2-nistp384
-//   - Ciphers: aes256-gcm@openssh.com
-//   - MACs: hmac-sha2-384
-//   - Password authentication: DISABLED
-//   - Public key authentication: DISABLED (must be enabled via WithCNSAPublicKeyAuth)
+// At least one host key is required. Users can only authenticate with a
+// public key: authorize is called for a key that meets the profile and
+// decides whether that key may log in as the connecting user, exactly like
+// [ssh.ServerConfig.PublicKeyCallback]. Keys that do not meet the profile are
+// rejected before authorize is called.
 //
-// CRITICAL: Host keys MUST be added via options (e.g., WithHostKeyFile). The server
-// will fail the handshake if no host keys are configured.
-func NewSSHServerConfig(options ...sshServerOption) (*ssh.ServerConfig, error) {
-	if !fips140.Enabled() {
-		return nil, errors.New("FIPS 140-3 mode must be enabled (GODEBUG=fips140=only) for CNSA compliant SSH config")
+// The caller may set other fields of the returned configuration, such as
+// ServerVersion or BannerCallback. Adding a host key directly, or replacing
+// the algorithm lists, undoes the profile.
+func (p Profile) SSHServerConfig(hostKeys []ssh.Signer, authorize func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error)) (*ssh.ServerConfig, error) {
+	if err := p.checkSSH(); err != nil {
+		return nil, err
+	}
+	if len(hostKeys) == 0 {
+		return nil, errors.New("cnsa: an SSH server needs at least one host key")
+	}
+	if authorize == nil {
+		return nil, errors.New("cnsa: an SSH server needs a callback that authorizes user public keys")
 	}
 
 	cfg := &ssh.ServerConfig{
-		// Configure cryptographic algorithms within the embedded ssh.Config.
-		Config: ssh.Config{
-			KeyExchanges: []string{
-				"ecdh-sha2-nistp384", // CNSA specified KEX
-			},
-			Ciphers: []string{
-				"aes256-gcm@openssh.com", // CNSA specified AES-256 (GCM preferred)
-			},
-			MACs: []string{
-				"hmac-sha2-384", // CNSA specified SHA-384 MAC
-			},
-			// Go's SSH library handles negotiation based on these lists.
-			// FIPS mode enforces underlying crypto implementation constraints.
-		},
-
-		// Disable password auth by default; prefer public key auth.
-		PasswordCallback: nil,
-
-		// Public key auth must be explicitly enabled via WithCNSAPublicKeyAuth option.
-		PublicKeyCallback: nil,
-
-		// Host keys MUST be added using cfg.AddHostKey() via options like WithHostKeyFile.
-	}
-
-	// Apply functional options to customize the configuration.
-	for _, opt := range options {
-		if err := opt(cfg); err != nil {
-			return nil, fmt.Errorf("failed to apply SSH server option: %w", err)
-		}
-	}
-
-	// Note: Cannot programmatically check for host keys here as the field is unexported.
-	// The caller is responsible for adding at least one host key via options.
-
-	return cfg, nil
-}
-
-// sshClientOption defines the functional option type for configuring an ssh.ClientConfig.
-type sshClientOption func(*ssh.ClientConfig) error
-
-// WithCNSACompliantHostKeyCallback returns an sshClientOption that sets a HostKeyCallback.
-// The configured callback first validates the server's host key against CNSA 2.0 requirements
-// using ValidateSSHPublicKey. If the key is compliant, it then invokes the provided
-// `underlyingCallback` (e.g., `knownhosts.New` callback) to verify host authenticity.
-// An `underlyingCallback` MUST be provided to prevent TOFU attacks.
-func WithCNSACompliantHostKeyCallback(underlyingCallback ssh.HostKeyCallback) sshClientOption {
-	return func(cfg *ssh.ClientConfig) error {
-		if underlyingCallback == nil {
-			// This check prevents configurations that are vulnerable to TOFU (Trust On First Use) attacks.
-			return errors.New("a non-nil underlying HostKeyCallback (e.g., for known_hosts verification) is required for CNSA compliant host key verification")
-		}
-		cfg.HostKeyCallback = func(hostname string, remote net.Addr, key ssh.PublicKey) error {
-			// Step 1: Validate the key's algorithm and size/curve per CNSA.
-			if err := ValidateSSHPublicKey(key); err != nil {
-				return fmt.Errorf("server host key for %s (addr: %s, type: %s) is not CNSA compliant: %w",
-					hostname, remote.String(), key.Type(), err)
+		Config:                  sshTransport(),
+		PublicKeyAuthAlgorithms: sshKeyAlgorithms(),
+		PublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if err := p.CheckSSHPublicKey(key); err != nil {
+				return nil, err
 			}
-			// Step 2: Perform standard host key verification (e.g., check known_hosts).
-			return underlyingCallback(hostname, remote, key)
-		}
-		return nil
-	}
-}
-
-// NewSSHClientConfig returns an ssh.ClientConfig configured with cryptographic algorithms
-// adhering to CNSA 2.0 classical baseline requirements.
-// Requires Go's FIPS 140-3 mode to be enabled (`GODEBUG=fips140=only`) and a non-empty username.
-//
-// Defaults:
-//   - KEX: ecdh-sha2-nistp384
-//   - Ciphers: aes256-gcm@openssh.com
-//   - MACs: hmac-sha2-384
-//   - HostKeyAlgorithms (accepted host key signature types): ecdsa-sha2-nistp384, rsa-sha2-512
-//
-// CRITICAL: A HostKeyCallback MUST be provided via options (e.g., using
-// WithCNSACompliantHostKeyCallback wrapping a known_hosts implementation) to ensure
-// server authenticity and prevent MITM attacks.
-// CRITICAL: Authentication methods (e.g., `ssh.PublicKeys(...)`) MUST be configured
-// by the caller by setting the `Auth` field on the returned config or via options.
-func NewSSHClientConfig(username string, options ...sshClientOption) (*ssh.ClientConfig, error) {
-	if !fips140.Enabled() {
-		return nil, errors.New("FIPS 140-3 mode must be enabled (GODEBUG=fips140=only) for CNSA compliant SSH config")
-	}
-	if username == "" {
-		return nil, errors.New("username is required for SSH client config")
-	}
-
-	cfg := &ssh.ClientConfig{
-		// Configure cryptographic algorithms within the embedded ssh.Config.
-		Config: ssh.Config{
-			KeyExchanges: []string{
-				"ecdh-sha2-nistp384", // CNSA specified KEX
-			},
-			Ciphers: []string{
-				"aes256-gcm@openssh.com", // CNSA specified AES-256 (GCM preferred)
-			},
-			MACs: []string{
-				"hmac-sha2-384", // CNSA specified SHA-384 MAC
-			},
+			return authorize(conn, key)
 		},
-
-		User: username,
-
-		// HostKeyAlgorithms restricts the signature algorithms the client accepts for host keys.
-		// It aligns with the keys validated by ValidateSSHPublicKey.
-		// "rsa-sha2-512" is used as the standard SSH identifier for strong RSA signatures.
-		HostKeyAlgorithms: []string{
-			ssh.KeyAlgoECDSA384, // "ecdsa-sha2-nistp384" (ECDSA P-384 key with SHA-384 digest)
-			"rsa-sha2-512",      // RSA key (>=3072 bits) with SHA-512 digest
-		},
-
-		// Auth methods must be provided by the caller. Initialize as empty.
-		Auth: []ssh.AuthMethod{},
-
-		// HostKeyCallback MUST be set via options for secure operation. Initialize as nil.
-		HostKeyCallback: nil,
 	}
-
-	// Apply functional options to customize the configuration.
-	for _, opt := range options {
-		if err := opt(cfg); err != nil {
-			return nil, fmt.Errorf("failed to apply SSH client option: %w", err)
-		}
-	}
-
-	// Enforce HostKeyCallback requirement post-options.
-	if cfg.HostKeyCallback == nil {
-		return nil, errors.New("critical security requirement: an SSH HostKeyCallback must be configured (e.g., using WithCNSACompliantHostKeyCallback)")
-	}
-
-	return cfg, nil
-}
-
-// LoadAuthorizedKeysFromFile loads public keys from a file path, parsing the content
-// in standard authorized_keys format (one key per line, comments allowed).
-// It validates each parsed key using the provided `validator` function (e.g., ValidateSSHPublicKey).
-// If a non-compliant key is found, it returns an error.
-// Returns a map where keys are the base64-encoded wire format of the authorized public keys.
-func LoadAuthorizedKeysFromFile(filePath string, validator func(key ssh.PublicKey) error) (map[string]bool, error) {
-	content, err := os.ReadFile(filePath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read authorized keys file %q: %w", filePath, err)
-	}
-
-	authorizedKeysMap := make(map[string]bool)
-
-	for len(content) > 0 {
-		// ssh.ParseAuthorizedKey consumes one key entry, handles comments/whitespace,
-		// and returns the remainder of the content.
-		key, _, _, rest, err := ssh.ParseAuthorizedKey(content)
+	for i, key := range hostKeys {
+		signer, err := p.SSHSigner(key)
 		if err != nil {
-			if err == io.EOF { // Expected end of file after processing all keys.
-				break
-			}
-			// Indicates a malformed entry in the file.
-			return nil, fmt.Errorf("failed to parse entry in authorized keys file %q: %w", filePath, err)
+			return nil, fmt.Errorf("%w (host key %d)", err, i)
 		}
-
-		// If a key was successfully parsed (ParseAuthorizedKey skips comment/empty lines)
-		if key != nil {
-			// Validate the key against CNSA requirements using the provided validator.
-			if validator != nil {
-				if errVal := validator(key); errVal != nil {
-					// Strict Enforcement: A non-compliant key in the authorized list is an error.
-					return nil, fmt.Errorf("non-CNSA compliant key (type: %s) found in authorized keys file %s: %w", key.Type(), filePath, errVal)
-				}
-			}
-			// Store the authorized key in its wire format (used by ssh library for comparison).
-			authorizedKeysMap[string(key.Marshal())] = true
-		}
-
-		// Continue parsing with the remainder of the file content.
-		content = rest
+		cfg.AddHostKey(signer)
 	}
-
-	// After parsing the entire file, check if any valid keys were actually found.
-	if len(authorizedKeysMap) == 0 {
-		// Return an error if the file was successfully read but contained no valid keys
-		// (or only comments/invalid entries). This prevents silent failures.
-		return nil, fmt.Errorf("no valid/compliant authorized keys found in %q", filePath)
-	}
-
-	return authorizedKeysMap, nil
+	return cfg, nil
 }
 
-// ExampleAuthorizedKeysCallback returns an ssh.PublicKeyCallback function suitable for use
-// with `WithCNSAPublicKeyAuth`. It checks if the public key presented by the client
-// exists in the `authorizedKeysMap`.
-// This map should be pre-populated by `LoadAuthorizedKeysFromFile` using a CNSA-compliant validator.
-func ExampleAuthorizedKeysCallback(authorizedKeysMap map[string]bool) func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
-	// Return the actual callback function.
-	return func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-		if authorizedKeysMap == nil {
-			// Defensive check: should not happen if used correctly, but prevents nil panic.
-			return nil, errors.New("internal error: authorized keys map is nil")
-		}
-		// Use the wire format of the key for lookup, matching how LoadAuthorizedKeysFromFile stores them.
-		keyString := string(key.Marshal())
-		if authorizedKeysMap[keyString] {
-			// Key is present in the map, therefore it's authorized.
-			// Return nil permissions (no specific restrictions).
-			return nil, nil
-		}
-		// Key not found in the map.
-		return nil, fmt.Errorf("public key for user %q is not authorized", conn.User())
+// SSHClientConfig returns a client configuration restricted to the profile.
+//
+// verifyHostKey decides whether a host key belongs to the server, exactly
+// like [ssh.ClientConfig.HostKeyCallback]; it is required, and it is only
+// called for host keys that meet the profile. The CNSA profiles for SSH do
+// not allow trusting a host key on first use, so do not pass
+// [ssh.InsecureIgnoreHostKey].
+//
+// Pass client keys through [Profile.SSHSigner] before turning them into an
+// authentication method with [ssh.PublicKeys].
+func (p Profile) SSHClientConfig(user string, verifyHostKey ssh.HostKeyCallback, auth ...ssh.AuthMethod) (*ssh.ClientConfig, error) {
+	if err := p.checkSSH(); err != nil {
+		return nil, err
 	}
+	if user == "" {
+		return nil, errors.New("cnsa: an SSH client needs a user name")
+	}
+	if verifyHostKey == nil {
+		return nil, errors.New("cnsa: an SSH client needs a callback that verifies the host key")
+	}
+
+	return &ssh.ClientConfig{
+		Config:            sshTransport(),
+		User:              user,
+		Auth:              auth,
+		HostKeyAlgorithms: sshKeyAlgorithms(),
+		HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+			if err := p.CheckSSHPublicKey(key); err != nil {
+				return fmt.Errorf("%w (host key of %s)", err, hostname)
+			}
+			return verifyHostKey(hostname, remote, key)
+		},
+	}, nil
 }
