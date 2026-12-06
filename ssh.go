@@ -57,7 +57,9 @@ func sshKeyAlgorithms() []string {
 // SSH certificates are not supported.
 //
 // The key is expected to come from a parser or from a signer, as the keys
-// that golang.org/x/crypto/ssh hands to its callbacks do.
+// that golang.org/x/crypto/ssh hands to its callbacks do. A nil key is
+// reported as an error, but a key assembled by hand that is incomplete can
+// make CheckSSHPublicKey panic, as it does golang.org/x/crypto/ssh.
 func (p Profile) CheckSSHPublicKey(key ssh.PublicKey) error {
 	if err := p.checkSSH(); err != nil {
 		return err

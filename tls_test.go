@@ -756,7 +756,8 @@ func TestCheckChain(t *testing.T) {
 	wantErr(t, "nil certificate", cnsa.Transitional.CheckChain([]*x509.Certificate{leaf.Leaf, nil}), "certificate 1 of the chain is nil")
 	wantErr(t, "certificate without a key", cnsa.Transitional.CheckChain([]*x509.Certificate{{}}), "not a CNSA algorithm")
 	wantErr(t, "RSA key without a modulus", cnsa.Transitional.CheckChain([]*x509.Certificate{leaf.Leaf, {PublicKey: &rsa.PublicKey{E: 65537}}}), "RSA modulus is 0 bits")
-	// Keys that x509.ParseCertificate never produces must not panic either.
+	// A nil public key is one of the malformed inputs that is reported as an
+	// error. Other hand-built keys are outside the contract of CheckChain.
 	wantErr(t, "nil RSA key", cnsa.Transitional.CheckChain([]*x509.Certificate{leaf.Leaf, {PublicKey: (*rsa.PublicKey)(nil)}}), "RSA public key is nil")
 	wantErr(t, "nil ECDSA key", cnsa.Transitional.CheckChain([]*x509.Certificate{{PublicKey: (*ecdsa.PublicKey)(nil)}}), "ECDSA public key is nil")
 	wantErr(t, "nil ML-DSA key", cnsa.Transitional.CheckChain([]*x509.Certificate{{PublicKey: (*mldsa.PublicKey)(nil)}}), "ML-DSA public key is nil")
