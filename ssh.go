@@ -55,6 +55,9 @@ func sshKeyAlgorithms() []string {
 // CheckSSHPublicKey reports whether an SSH public key meets the profile: an
 // ML-DSA-87 key, an ECDSA key on P-384, or an RSA key of 3072 or 4096 bits.
 // SSH certificates are not supported.
+//
+// The key is expected to come from a parser or from a signer, as the keys
+// that golang.org/x/crypto/ssh hands to its callbacks do.
 func (p Profile) CheckSSHPublicKey(key ssh.PublicKey) error {
 	if err := p.checkSSH(); err != nil {
 		return err
@@ -63,7 +66,7 @@ func (p Profile) CheckSSHPublicKey(key ssh.PublicKey) error {
 		return errors.New("cnsa: no SSH public key")
 	}
 	if _, ok := key.(*ssh.Certificate); ok {
-		return fmt.Errorf("cnsa: SSH certificates (%s) are not supported", key.Type())
+		return errors.New("cnsa: SSH certificates are not supported")
 	}
 	cpk, ok := key.(ssh.CryptoPublicKey)
 	if !ok {
@@ -129,10 +132,14 @@ func (p Profile) SSHSigner(signer ssh.Signer) (ssh.Signer, error) {
 // Adding a host key directly, replacing the algorithm lists or
 // PublicKeyCallback, or setting PasswordCallback, KeyboardInteractiveCallback,
 // GSSAPIWithMICConfig, NoClientAuth or NoClientAuthCallback undoes the
-// profile. A VerifiedPublicKeyCallback may be added, but it must not return an
-// [ssh.PartialSuccessError]: golang.org/x/crypto/ssh installs the steps named
-// there as they are, without the checks of the profile. Ask for further steps
-// from authorize instead.
+// profile.
+//
+// A VerifiedPublicKeyCallback may be added only when users authenticate in a
+// single step; it cannot be combined with further steps. While one is set,
+// golang.org/x/crypto/ssh aborts the connection if authorize returns an
+// [ssh.PartialSuccessError], and it installs the steps named by a partial
+// success from VerifiedPublicKeyCallback itself as they are, without the
+// checks of the profile.
 func (p Profile) SSHServerConfig(hostKeys []ssh.Signer, authorize func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error)) (*ssh.ServerConfig, error) {
 	if err := p.checkSSH(); err != nil {
 		return nil, err

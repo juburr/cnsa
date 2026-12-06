@@ -72,6 +72,11 @@ func checkMLDSAPublicKey(pub *mldsa.PublicKey) error {
 // anchor last. CheckChain does not verify the chain; it inspects the public
 // key of every certificate and the algorithm that signed every certificate
 // except the trust anchor, whose own signature nothing relies on.
+//
+// The certificates are expected to come from a parser such as
+// [x509.ParseCertificate], as verified chains do. A nil certificate or public
+// key is reported as an error, but a certificate assembled by hand around an
+// incomplete key can make CheckChain panic, as it does the standard library.
 func (p Profile) CheckChain(chain []*x509.Certificate) error {
 	if err := p.check(); err != nil {
 		return err

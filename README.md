@@ -157,7 +157,7 @@ cfg, err := cnsa.Transitional.SSHClientConfig("alice", knownHosts, ssh.PublicKey
 
 The server callback can require a further step by returning an `ssh.PartialSuccessError`. Keys offered in later steps are checked like the first, a password is allowed, as RFC 9212 allows it, and a step that offers keyboard-interactive or GSSAPI authentication fails the attempt.
 
-Leave the fields of the returned `ssh.ServerConfig` that decide who gets in as they are: setting another authentication callback, or replacing `PublicKeyCallback`, the host keys or the algorithm lists, undoes the profile. A `VerifiedPublicKeyCallback` may be added, but it must not return an `ssh.PartialSuccessError`, because the steps named there are installed without the profile's checks.
+Leave the fields of the returned `ssh.ServerConfig` that decide who gets in as they are: setting another authentication callback, or replacing `PublicKeyCallback`, the host keys or the algorithm lists, undoes the profile. A `VerifiedPublicKeyCallback` may be added only when users authenticate in a single step. While one is set, `golang.org/x/crypto/ssh` aborts the connection if the server callback asks for a further step, and the steps named by a partial success from `VerifiedPublicKeyCallback` itself are installed without the profile's checks.
 
 `SSHClientConfig` restricts the transport and the host key, and uses the authentication methods you pass as they are. Pass keys through `SSHSigner` first, as above. RFC 9212 permits passwords as well, and no other method.
 

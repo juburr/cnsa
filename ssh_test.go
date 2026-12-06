@@ -533,3 +533,61 @@ func TestSSHPartialSuccess(t *testing.T) {
 		}
 	})
 }
+
+// TestSSHVerifiedPublicKeyCallback pins what the documentation of
+// SSHServerConfig says about golang.org/x/crypto/ssh: a
+// VerifiedPublicKeyCallback works with authentication in one step, and the
+// connection is aborted when authorize asks for another step while one is
+// set.
+func TestSSHVerifiedPublicKeyCallback(t *testing.T) {
+	hostKey, userKey := newSSHSigner(t, p384), newSSHSigner(t, p384)
+	client := mustSSHClient(t, hostKey.PublicKey(), userKey)
+
+	t.Run("one step", func(t *testing.T) {
+		server := mustSSHServer(t, hostKey, userKey.PublicKey())
+		var verified bool
+		server.VerifiedPublicKeyCallback = func(_ ssh.ConnMetadata, _ ssh.PublicKey, perms *ssh.Permissions, _ string) (*ssh.Permissions, error) {
+			verified = true
+			return perms, nil
+		}
+		if _, srvErr, cliErr := sshHandshake(t, server, client); srvErr != nil || cliErr != nil {
+			t.Fatalf("handshake failed: server: %v, client: %v", srvErr, cliErr)
+		}
+		if !verified {
+			t.Error("VerifiedPublicKeyCallback was not called")
+		}
+	})
+
+	t.Run("with a further step", func(t *testing.T) {
+		server, err := cnsa.Transitional.SSHServerConfig([]ssh.Signer{hostKey},
+			func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
+				return nil, &ssh.PartialSuccessError{Next: ssh.ServerAuthCallbacks{
+					PublicKeyCallback: allowKey(userKey.PublicKey()),
+				}}
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+		server.VerifiedPublicKeyCallback = func(_ ssh.ConnMetadata, _ ssh.PublicKey, perms *ssh.Permissions, _ string) (*ssh.Permissions, error) {
+			return perms, nil
+		}
+		_, srvErr, cliErr := sshHandshake(t, server, client)
+		wantErr(t, "server handshake", srvErr, "must not return partial success when VerifiedPublicKeyCallback is defined")
+		if cliErr == nil {
+			t.Error("the client logged in")
+		}
+	})
+}
+
+// TestCheckSSHPublicKeyCertificates checks that certificates are refused
+// whatever state they are in.
+func TestCheckSSHPublicKeyCertificates(t *testing.T) {
+	for name, cert := range map[string]*ssh.Certificate{
+		"empty":     {},
+		"typed nil": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			wantErr(t, "CheckSSHPublicKey", cnsa.Transitional.CheckSSHPublicKey(cert), "SSH certificates are not supported")
+		})
+	}
+}
