@@ -16,6 +16,8 @@ import (
 	"log"
 	"net"
 	"os"
+	"strings"
+	"time"
 
 	"github.com/juburr/cnsa/v2"
 	"golang.org/x/crypto/ssh"
@@ -92,9 +94,17 @@ func loadAuthorizedKeys(file string) ([]ssh.PublicKey, error) {
 	var keys []ssh.PublicKey
 	for len(bytes.TrimSpace(rest)) > 0 {
 		var key ssh.PublicKey
-		key, _, _, rest, err = ssh.ParseAuthorizedKey(rest)
+		var options []string
+		key, _, options, rest, err = ssh.ParseAuthorizedKey(rest)
 		if err != nil {
 			return nil, fmt.Errorf("parsing %s: %w", file, err)
+		}
+		// Options such as from="..." or expiry-time="..." restrict what a
+		// key may do. This example does not enforce any of them, and
+		// ignoring them would grant more than the file says.
+		if len(options) > 0 {
+			return nil, fmt.Errorf("%s: the entry for key %s has options (%s), which this example does not enforce",
+				file, ssh.FingerprintSHA256(key), strings.Join(options, ","))
 		}
 		// Refuse to start with a key that could never log in.
 		if err := cnsa.Transitional.CheckSSHPublicKey(key); err != nil {
@@ -108,14 +118,28 @@ func loadAuthorizedKeys(file string) ([]ssh.PublicKey, error) {
 	return keys, nil
 }
 
+// loginTimeout is how long a client has to complete the handshake and
+// authenticate. Without it, a client that connects and stays silent would
+// hold on to the connection and its goroutine for as long as it likes.
+const loginTimeout = 30 * time.Second
+
 func serve(raw net.Conn, cfg *ssh.ServerConfig) {
 	defer raw.Close()
+	if err := raw.SetDeadline(time.Now().Add(loginTimeout)); err != nil {
+		log.Printf("%s: setting the login deadline: %v", raw.RemoteAddr(), err)
+		return
+	}
 	conn, channels, requests, err := ssh.NewServerConn(raw, cfg)
 	if err != nil {
 		log.Printf("%s: handshake failed: %v", raw.RemoteAddr(), err)
 		return
 	}
 	defer conn.Close()
+	// The user is authenticated; a session may last as long as it needs to.
+	if err := raw.SetDeadline(time.Time{}); err != nil {
+		log.Printf("%s: clearing the login deadline: %v", raw.RemoteAddr(), err)
+		return
+	}
 	algos := conn.Conn.(ssh.AlgorithmsConnMetadata).Algorithms()
 	log.Printf("%s: %s logged in (%s, %s, %s)", conn.RemoteAddr(), conn.User(),
 		algos.KeyExchange, algos.HostKey, algos.Read.Cipher)

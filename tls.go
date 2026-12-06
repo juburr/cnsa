@@ -18,25 +18,32 @@ import (
 //     [PostQuantum], and additionally the SecP384r1MLKEM1024 hybrid and ECDH
 //     with P-384 for [Transitional];
 //   - rejects a peer unless one of its verified certificate chains passes
-//     [Profile.CheckChain];
+//     [Profile.CheckChain], before any callback of base sees the chain;
 //   - disables session tickets and resumption, because crypto/tls encrypts
 //     the tickets it issues with AES-128.
 //
 // TLSConfig returns an error if base cannot meet the profile: if a certificate
 // in Certificates or NameToCertificate fails [Profile.CheckTLSCertificate], if
-// InsecureSkipVerify is set, or if ClientAuth asks for a client certificate
-// without verifying it. Certificates supplied later by GetCertificate or
-// GetClientCertificate are checked when they are used, and a configuration
+// InsecureSkipVerify is set, if ClientAuth asks for a client certificate
+// without verifying it, or if EncryptedClientHelloConfigList is set.
+// Certificates supplied later by GetCertificate or GetClientCertificate are
+// checked when they are used, which fails that handshake, and a configuration
 // returned by GetConfigForClient is restricted in the same way as base.
+//
+// Encrypted Client Hello is refused for clients because crypto/tls runs
+// neither VerifyPeerCertificate nor VerifyConnection when a server rejects
+// it, so the certificate that vouches for the server's retry configuration
+// would go unchecked, and because the algorithms that protect the inner
+// ClientHello cannot be restricted.
 //
 // A server only authenticates its clients if base asks for it: set ClientAuth
 // to [tls.RequireAndVerifyClientCert] to require a client certificate.
 //
 // The result has its own copy of the certificates, so later changes to those
 // of base do not affect it. Every other field of base is preserved, including
-// VerifyPeerCertificate and VerifyConnection, which run in addition to the
-// checks above. Changing the fields listed above on the returned
-// configuration undoes the profile.
+// VerifyPeerCertificate and VerifyConnection, which run after the checks
+// above and only for a peer that passed them. Changing the fields listed
+// above on the returned configuration undoes the profile.
 //
 // TLSConfig cannot remove TLS_AES_128_GCM_SHA256 from the cipher suites that
 // crypto/tls negotiates; see the package documentation.
@@ -60,6 +67,9 @@ func (p Profile) TLSConfig(base *tls.Config) (*tls.Config, error) {
 	case tls.NoClientCert, tls.VerifyClientCertIfGiven, tls.RequireAndVerifyClientCert:
 	default:
 		return nil, fmt.Errorf("cnsa: ClientAuth is %v, which accepts client certificates without verifying them", cfg.ClientAuth)
+	}
+	if cfg.EncryptedClientHelloConfigList != nil {
+		return nil, errors.New("cnsa: EncryptedClientHelloConfigList is set, and a server that rejects Encrypted Client Hello would not be checked against the profile")
 	}
 
 	// Clone shares the certificates with base. Copy them, so that a later
@@ -97,16 +107,15 @@ func (p Profile) TLSConfig(base *tls.Config) (*tls.Config, error) {
 	cfg.CurvePreferences = p.tlsGroups()
 	cfg.SessionTicketsDisabled = true
 
+	// The callbacks get the same treatment as the certificates above: what
+	// they return is copied, and the copy is what is checked and served.
 	if get := cfg.GetCertificate; get != nil {
 		cfg.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			cert, err := get(hello)
 			if err != nil || cert == nil {
 				return cert, err
 			}
-			if err := p.CheckTLSCertificate(cert); err != nil {
-				return nil, err
-			}
-			return cert, nil
+			return p.copyCertificate(cert)
 		}
 	}
 	if get := cfg.GetClientCertificate; get != nil {
@@ -116,10 +125,7 @@ func (p Profile) TLSConfig(base *tls.Config) (*tls.Config, error) {
 			if err != nil || cert == nil || len(cert.Certificate) == 0 {
 				return cert, err
 			}
-			if err := p.CheckTLSCertificate(cert); err != nil {
-				return nil, err
-			}
-			return cert, nil
+			return p.copyCertificate(cert)
 		}
 	}
 	if get := cfg.GetConfigForClient; get != nil {
@@ -131,13 +137,29 @@ func (p Profile) TLSConfig(base *tls.Config) (*tls.Config, error) {
 			return p.TLSConfig(c)
 		}
 	}
-	next := cfg.VerifyConnection
-	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
-		if err := p.checkPeer(cs); err != nil {
+
+	// The peer is checked twice. VerifyPeerCertificate is the first callback
+	// crypto/tls runs after it has verified the chain, so the check there
+	// comes before any code of the application, which is handed the same
+	// certificates and could change them. VerifyConnection also runs on
+	// resumed connections, which skip VerifyPeerCertificate.
+	verifyPeer := cfg.VerifyPeerCertificate
+	cfg.VerifyPeerCertificate = func(rawCerts [][]byte, chains [][]*x509.Certificate) error {
+		if err := p.checkPeer(len(rawCerts) > 0, chains); err != nil {
 			return err
 		}
-		if next != nil {
-			return next(cs)
+		if verifyPeer != nil {
+			return verifyPeer(rawCerts, chains)
+		}
+		return nil
+	}
+	verifyConn := cfg.VerifyConnection
+	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		if err := p.checkPeer(len(cs.PeerCertificates) > 0, cs.VerifiedChains); err != nil {
+			return err
+		}
+		if verifyConn != nil {
+			return verifyConn(cs)
 		}
 		return nil
 	}
@@ -156,16 +178,13 @@ func (p Profile) copyCertificate(cert *tls.Certificate) (*tls.Certificate, error
 	for i, der := range cert.Certificate {
 		c.Certificate[i] = bytes.Clone(der)
 	}
-	// Parse the leaf again instead of keeping the caller's, which can be
-	// out of date and which the caller can still change.
-	leaf, err := x509.ParseCertificate(c.Certificate[0])
+	// The copy gets a leaf parsed from its own encoding instead of the
+	// caller's, which can be out of date and which the caller can change.
+	leaf, err := p.checkEncodedChain(c.Certificate)
 	if err != nil {
-		return nil, fmt.Errorf("cnsa: parsing certificate 0 of the chain: %w", err)
-	}
-	c.Leaf = leaf
-	if err := p.CheckTLSCertificate(&c); err != nil {
 		return nil, err
 	}
+	c.Leaf = leaf
 	return &c, nil
 }
 
@@ -179,22 +198,22 @@ func (p Profile) tlsGroups() []tls.CurveID {
 }
 
 // checkPeer reports whether the peer of a connection authenticated itself
-// with a certificate chain that meets the profile. It runs on every
-// connection, including resumed ones.
-func (p Profile) checkPeer(cs tls.ConnectionState) error {
-	if len(cs.PeerCertificates) == 0 {
-		// A server that did not ask for a client certificate. A client
-		// always receives one from the server.
+// with a certificate chain that meets the profile.
+func (p Profile) checkPeer(presented bool, verifiedChains [][]*x509.Certificate) error {
+	if !presented {
+		// A server that did not ask for a client certificate, or that let a
+		// client in without one. A client always receives a certificate
+		// from the server.
 		return nil
 	}
-	if len(cs.VerifiedChains) == 0 {
+	if len(verifiedChains) == 0 {
 		return errors.New("cnsa: the peer's certificate was not verified")
 	}
 	// The peer is authenticated by any one valid chain, so one chain that
 	// meets the profile is enough. crypto/tls applies its FIPS 140-3 rules
 	// to chains in the same way.
 	var first error
-	for _, chain := range cs.VerifiedChains {
+	for _, chain := range verifiedChains {
 		err := p.CheckChain(chain)
 		if err == nil {
 			return nil

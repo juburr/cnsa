@@ -16,7 +16,7 @@ cfg, err := cnsa.Transitional.TLSConfig(&tls.Config{
 
 There are two profiles. `cnsa.Transitional`, above, prefers the quantum-resistant CNSA 2.0 algorithms and still accepts CNSA 1.0. `cnsa.PostQuantum` accepts CNSA 2.0 only. [Profiles](#profiles) compares them.
 
-Everything fails closed. A configuration is refused at startup if FIPS 140-3 mode is off, if your own certificate or host key does not meet the profile, or if the settings you passed in would accept a certificate without verifying it. Whether a TLS server asks its clients for a certificate at all remains your decision; see [TLS](#tls).
+Everything fails closed. A configuration is refused when it is created if FIPS 140-3 mode is off, if a certificate or host key you configured does not meet the profile, or if the settings you passed in would accept a certificate without verifying it. A certificate that one of your callbacks supplies later is checked when it is used, and fails that handshake. Whether a TLS server asks its clients for a certificate at all remains your decision; see [TLS](#tls).
 
 > [!IMPORTANT]
 > This package does not make a system CNSA compliant on its own. It can only restrict what the Go standard library lets a caller restrict, and one gap matters in particular: **Go cannot disable `TLS_AES_128_GCM_SHA256` in TLS 1.3**, and two Go programs talking to each other always negotiate it. Read [Known limitations](#known-limitations) before you rely on it.
@@ -114,12 +114,12 @@ The returned configuration:
 
 - **Negotiates TLS 1.3 only.**
 - **Offers only the key exchange groups of the profile.**
-- **Checks the peer's certificate chain.** Every certificate in the chain must have an acceptable key, and every certificate except the trust anchor must be signed with an acceptable algorithm. When several chains are valid, as with cross-signed authorities, one chain that meets the profile is enough. The check also covers client certificates.
-- **Checks your own certificates**, those in `Certificates` and in the deprecated `NameToCertificate`, when the configuration is created, and keeps its own copy of them. Certificates returned by `GetCertificate` and `GetClientCertificate` are checked when they are used. A configuration returned by `GetConfigForClient` is restricted in the same way.
+- **Checks the peer's certificate chain** before your own callbacks see it. Every certificate in the chain must have an acceptable key, and every certificate except the trust anchor must be signed with an acceptable algorithm. When several chains are valid, as with cross-signed authorities, one chain that meets the profile is enough. The check also covers client certificates.
+- **Checks your own certificates**, those in `Certificates` and in the deprecated `NameToCertificate`, when the configuration is created, and keeps its own copy of them. Certificates returned by `GetCertificate` and `GetClientCertificate` are copied and checked when they are used. The encoded certificates are what is checked; `Leaf` is ignored. A configuration returned by `GetConfigForClient` is restricted in the same way.
 - **Disables session tickets and resumption.** `crypto/tls` encrypts the tickets it issues with AES-128.
-- **Refuses** `InsecureSkipVerify` and the `ClientAuth` modes that accept a client certificate without verifying it. It does not turn client authentication on.
+- **Refuses** `InsecureSkipVerify`, the `ClientAuth` modes that accept a client certificate without verifying it, and `EncryptedClientHelloConfigList`. It does not turn client authentication on.
 
-Your own `VerifyConnection` and `VerifyPeerCertificate` callbacks are kept and run in addition to these checks. Every other field is left as you set it.
+Your own `VerifyConnection` and `VerifyPeerCertificate` callbacks are kept. They run after these checks, and only for a peer that passed them. Every other field is left as you set it.
 
 `CheckChain` and `CheckTLSCertificate` expose the certificate rules on their own, for example to validate a certificate at deployment time.
 
@@ -132,7 +132,7 @@ Only the `Transitional` profile is available for SSH, because `golang.org/x/cryp
 | Key exchange | `ecdh-sha2-nistp384` |
 | Cipher | `aes256-gcm@openssh.com` |
 | Host keys and user keys | `ssh-mldsa-87`, `ecdsa-sha2-nistp384`, or RSA of 3072 or 4096 bits with `rsa-sha2-512` |
-| User authentication accepted by a server | Public key only |
+| User authentication accepted by a server | Public key; further steps may ask for more public keys or a password |
 
 ```go
 // Server
@@ -154,6 +154,8 @@ if err != nil {
 }
 cfg, err := cnsa.Transitional.SSHClientConfig("alice", knownHosts, ssh.PublicKeys(signer))
 ```
+
+The server callback can require a further step by returning an `ssh.PartialSuccessError`. Keys offered in later steps are checked like the first, a password is allowed, as RFC 9212 allows it, and a step that offers keyboard-interactive or GSSAPI authentication fails the attempt.
 
 `SSHClientConfig` restricts the transport and the host key, and uses the authentication methods you pass as they are. Pass keys through `SSHSigner` first, as above. RFC 9212 permits passwords as well, and no other method.
 
@@ -191,6 +193,7 @@ Earlier versions offered `WithRejectAES128`, which closed the connection after a
 
 - **Key exchange preference.** `crypto/tls` ignores the order of the configured groups. Between two `Transitional` peers it picks the P-384 + ML-KEM-1024 hybrid, where the CNSA 2.0 profile for TLS asks for pure ML-KEM-1024 first. `PostQuantum` offers pure ML-KEM-1024 only, which Go does not enable by default, so the peer has to enable it explicitly or use this package.
 - **RSA leaf certificates are refused in TLS**, whatever their size. TLS 1.3 lets the signer of an RSA handshake signature choose the hash, and `crypto/tls` neither lets the verifier require SHA-384 nor reports which hash the peer used. RSA keys remain acceptable for certificate authorities under `Transitional`, where the hash is part of the certificate and is checked.
+- **Encrypted Client Hello is refused for clients.** When a server rejects ECH, `crypto/tls` skips `VerifyPeerCertificate` and `VerifyConnection`, so the certificate that vouches for the server's retry configuration would not be checked against the profile, and the HPKE algorithms that protect the inner ClientHello cannot be restricted. A server's `EncryptedClientHelloKeys` are not inspected; the algorithms in them are yours to choose.
 - **Certificate revocation is not checked.** `crypto/tls` does not check CRLs or OCSP, and neither does this package.
 - **SSH has no post-quantum key exchange.** `golang.org/x/crypto/ssh` does not implement `mlkem1024-sha384`. Its ML-DSA support follows an Internet-Draft and may not interoperate with other implementations yet.
 - **SSH certificates are not supported.** Only plain public keys are accepted for hosts and users.

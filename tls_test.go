@@ -1,6 +1,7 @@
 package cnsa_test
 
 import (
+	"crypto/ecdsa"
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
@@ -449,6 +450,11 @@ func TestTLSConfigRejectsBase(t *testing.T) {
 			want: "without verifying them",
 		},
 		{
+			name: "Encrypted Client Hello",
+			base: func(*testing.T) *tls.Config { return &tls.Config{EncryptedClientHelloConfigList: []byte{0}} },
+			want: "EncryptedClientHelloConfigList",
+		},
+		{
 			name: "ECDSA P-256 certificate",
 			base: func(t *testing.T) *tls.Config {
 				return &tls.Config{Certificates: []tls.Certificate{root.leaf(t, p384, 0), root.leaf(t, p256, 0)}}
@@ -746,6 +752,10 @@ func TestCheckChain(t *testing.T) {
 		t.Errorf("directly trusted leaf: %v", err)
 	}
 	wantErr(t, "empty chain", cnsa.Transitional.CheckChain(nil), "empty certificate chain")
+	wantErr(t, "nil certificate", cnsa.Transitional.CheckChain([]*x509.Certificate{leaf.Leaf, nil}), "certificate 1 of the chain is nil")
+	wantErr(t, "certificate without a key", cnsa.Transitional.CheckChain([]*x509.Certificate{{}}), "not a CNSA algorithm")
+	wantErr(t, "RSA key without a modulus", cnsa.Transitional.CheckChain([]*x509.Certificate{leaf.Leaf, {PublicKey: &rsa.PublicKey{E: 65537}}}), "RSA modulus is 0 bits")
+	wantErr(t, "ECDSA key without a curve", cnsa.Transitional.CheckChain([]*x509.Certificate{{PublicKey: &ecdsa.PublicKey{}}}), "not P-384")
 
 	// An RSA key is acceptable for an authority but not for a leaf.
 	rsaRoot := newRoot(t, rsa3072, x509.SHA384WithRSA)
@@ -773,25 +783,103 @@ func TestCheckTLSCertificate(t *testing.T) {
 	wantErr(t, "garbage", cnsa.Transitional.CheckTLSCertificate(&tls.Certificate{Certificate: [][]byte{{1, 2, 3}}}), "parsing certificate 0")
 }
 
-// TestTLSCertificateLeafMismatch checks that the encoded certificate is what
-// gets checked when the cached Leaf describes a different one.
-func TestTLSCertificateLeafMismatch(t *testing.T) {
+// TestTLSCertificateIgnoresLeaf checks that the encoded certificate is what
+// gets checked, whatever the cached Leaf says.
+func TestTLSCertificateIgnoresLeaf(t *testing.T) {
 	root := newRoot(t, p384, 0)
-	good := root.leaf(t, p384, 0)
-	weak := root.leaf(t, p384, x509.ECDSAWithSHA256)
-	weak.Leaf = good.Leaf
-
 	const want = "signed with ECDSA-SHA256"
-	wantErr(t, "CheckTLSCertificate", cnsa.Transitional.CheckTLSCertificate(&weak), want)
 
-	_, err := cnsa.Transitional.TLSConfig(&tls.Config{Certificates: []tls.Certificate{weak}})
-	wantErr(t, "TLSConfig", err, want)
+	for _, tt := range []struct {
+		name string
+		leaf func(t *testing.T, weak *x509.Certificate) *x509.Certificate
+	}{
+		{"Leaf of another certificate", func(t *testing.T, _ *x509.Certificate) *x509.Certificate {
+			return root.leaf(t, p384, 0).Leaf
+		}},
+		// The same encoding, so comparing Raw does not catch it.
+		{"Leaf with altered fields", func(_ *testing.T, weak *x509.Certificate) *x509.Certificate {
+			forged := *weak
+			forged.SignatureAlgorithm = x509.ECDSAWithSHA384
+			return &forged
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			weak := root.leaf(t, p384, x509.ECDSAWithSHA256)
+			weak.Leaf = tt.leaf(t, weak.Leaf)
 
-	server := mustTLS(t, cnsa.Transitional, &tls.Config{
-		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &weak, nil },
+			wantErr(t, "CheckTLSCertificate", cnsa.Transitional.CheckTLSCertificate(&weak), want)
+
+			_, err := cnsa.Transitional.TLSConfig(&tls.Config{Certificates: []tls.Certificate{weak}})
+			wantErr(t, "TLSConfig", err, want)
+
+			server := mustTLS(t, cnsa.Transitional, &tls.Config{
+				GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &weak, nil },
+			})
+			srv, _ := handshake(t, server, &tls.Config{RootCAs: root.pool(), ServerName: serverName})
+			wantErr(t, "server handshake", srv.err, want)
+
+			client := mustTLS(t, cnsa.Transitional, &tls.Config{
+				RootCAs:    root.pool(),
+				ServerName: serverName,
+				GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+					return &weak, nil
+				},
+			})
+			_, cli := handshake(t, &tls.Config{
+				Certificates: []tls.Certificate{root.leaf(t, p384, 0)},
+				ClientAuth:   tls.RequireAnyClientCert,
+			}, client)
+			wantErr(t, "client handshake", cli.err, want)
+		})
+	}
+}
+
+// TestTLSProfileRunsBeforeVerifyPeerCertificate checks that the callback of
+// the application only sees chains that passed the profile. crypto/tls hands
+// it the very certificates that the profile inspects, so a callback that ran
+// first could change them.
+func TestTLSProfileRunsBeforeVerifyPeerCertificate(t *testing.T) {
+	root := newRoot(t, p384, 0)
+	var calls int
+	client := mustTLS(t, cnsa.Transitional, &tls.Config{
+		RootCAs:    root.pool(),
+		ServerName: serverName,
+		VerifyPeerCertificate: func(_ [][]byte, chains [][]*x509.Certificate) error {
+			calls++
+			for _, chain := range chains {
+				chain[0].SignatureAlgorithm = x509.ECDSAWithSHA384
+			}
+			return nil
+		},
 	})
-	srv, _ := handshake(t, server, &tls.Config{RootCAs: root.pool(), ServerName: serverName})
-	wantErr(t, "server handshake", srv.err, want)
+
+	weak := root.leaf(t, p384, x509.ECDSAWithSHA256)
+	_, cli := handshake(t, &tls.Config{Certificates: []tls.Certificate{weak}}, client)
+	wantErr(t, "client handshake", cli.err, "signed with ECDSA-SHA256")
+	if calls != 0 {
+		t.Errorf("the application's callback ran %d times for a chain that fails the profile", calls)
+	}
+
+	// It still runs for a chain that passes.
+	_, cli = handshake(t, &tls.Config{Certificates: []tls.Certificate{root.leaf(t, p384, 0)}}, client)
+	if cli.err != nil || calls != 1 {
+		t.Errorf("got error %v after %d calls, want no error after 1 call", cli.err, calls)
+	}
+}
+
+// TestTLSClientWithoutCertificate checks that the wrapped callbacks let a
+// client through that was allowed not to present a certificate.
+func TestTLSClientWithoutCertificate(t *testing.T) {
+	root := newRoot(t, p384, 0)
+	server := mustTLS(t, cnsa.Transitional, &tls.Config{
+		Certificates: []tls.Certificate{root.leaf(t, p384, 0)},
+		ClientAuth:   tls.VerifyClientCertIfGiven,
+		ClientCAs:    root.pool(),
+	})
+	srv, cli := handshake(t, server, &tls.Config{RootCAs: root.pool(), ServerName: serverName})
+	if srv.err != nil || cli.err != nil {
+		t.Fatalf("handshake failed: server: %v, client: %v", srv.err, cli.err)
+	}
 }
 
 // TestTLSNameToCertificate covers the deprecated field that crypto/tls still

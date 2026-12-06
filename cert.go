@@ -1,7 +1,6 @@
 package cnsa
 
 import (
-	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/mldsa"
@@ -18,13 +17,29 @@ import (
 // forbids accepting a signature from any other. The bounds on the exponent
 // are those of RFC 8603; an int cannot reach its upper bound of 2^256.
 func checkRSAPublicKey(pub *rsa.PublicKey) error {
-	if bits := pub.N.BitLen(); bits != 3072 && bits != 4096 {
+	bits := 0
+	if pub.N != nil {
+		bits = pub.N.BitLen()
+	}
+	if bits != 3072 && bits != 4096 {
 		return fmt.Errorf("RSA modulus is %d bits, not 3072 or 4096", bits)
 	}
 	if pub.E <= 1<<16 || pub.E%2 == 0 {
 		return fmt.Errorf("RSA public exponent is %d, not an odd number greater than 65536", pub.E)
 	}
 	return nil
+}
+
+// checkECDSAPublicKey reports whether an ECDSA public key is on P-384.
+func checkECDSAPublicKey(pub *ecdsa.PublicKey) error {
+	if pub.Curve == elliptic.P384() {
+		return nil
+	}
+	name := "an unknown curve"
+	if pub.Curve != nil {
+		name = "curve " + pub.Curve.Params().Name
+	}
+	return fmt.Errorf("ECDSA public key is on %s, not P-384", name)
 }
 
 // CheckChain reports whether a verified certificate chain meets the profile.
@@ -42,6 +57,9 @@ func (p Profile) CheckChain(chain []*x509.Certificate) error {
 		return errors.New("cnsa: empty certificate chain")
 	}
 	for i, cert := range chain {
+		if cert == nil {
+			return fmt.Errorf("cnsa: certificate %d of the chain is nil", i)
+		}
 		if err := p.checkPublicKey(cert, i == 0); err != nil {
 			return err
 		}
@@ -58,32 +76,42 @@ func (p Profile) CheckChain(chain []*x509.Certificate) error {
 // about to present meets the profile. It checks the leaf and every other
 // certificate in cert.Certificate, including the algorithm that signed each
 // of them.
+//
+// The encoded certificates are what crypto/tls sends, so they are parsed and
+// checked; cert.Leaf is ignored.
 func (p Profile) CheckTLSCertificate(cert *tls.Certificate) error {
 	if err := p.check(); err != nil {
 		return err
 	}
-	if cert == nil || len(cert.Certificate) == 0 {
+	if cert == nil {
 		return errors.New("cnsa: no certificate")
 	}
-	for i, der := range cert.Certificate {
-		// crypto/tls sends the encoded certificates, so those are what
-		// must be checked. Leaf is a cache that the caller filled in, and
-		// it is only trusted when it matches.
-		c := cert.Leaf
-		if i > 0 || c == nil || !bytes.Equal(c.Raw, der) {
-			var err error
-			if c, err = x509.ParseCertificate(der); err != nil {
-				return fmt.Errorf("cnsa: parsing certificate %d of the chain: %w", i, err)
-			}
+	_, err := p.checkEncodedChain(cert.Certificate)
+	return err
+}
+
+// checkEncodedChain parses a chain that this program is about to present,
+// reports whether it meets the profile, and returns the parsed leaf.
+func (p Profile) checkEncodedChain(chain [][]byte) (leaf *x509.Certificate, err error) {
+	if len(chain) == 0 {
+		return nil, errors.New("cnsa: no certificate")
+	}
+	for i, der := range chain {
+		c, err := x509.ParseCertificate(der)
+		if err != nil {
+			return nil, fmt.Errorf("cnsa: parsing certificate %d of the chain: %w", i, err)
 		}
 		if err := p.checkPublicKey(c, i == 0); err != nil {
-			return err
+			return nil, err
 		}
 		if err := p.checkSignatureAlgorithm(c); err != nil {
-			return err
+			return nil, err
+		}
+		if i == 0 {
+			leaf = c
 		}
 	}
-	return nil
+	return leaf, nil
 }
 
 // checkPublicKey reports whether the public key of cert is acceptable. Leaf
@@ -100,8 +128,8 @@ func (p Profile) checkPublicKey(cert *x509.Certificate, leaf bool) error {
 		if p == PostQuantum {
 			return certErrorf(cert, "ECDSA public key is not allowed by the %v profile, which requires ML-DSA-87", p)
 		}
-		if pub.Curve != elliptic.P384() {
-			return certErrorf(cert, "ECDSA public key is on curve %s, not P-384", pub.Curve.Params().Name)
+		if err := checkECDSAPublicKey(pub); err != nil {
+			return certErrorf(cert, "%v", err)
 		}
 		return nil
 	case *rsa.PublicKey:

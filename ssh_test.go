@@ -412,3 +412,124 @@ func TestCheckSSHPublicKeyRSAParameters(t *testing.T) {
 		})
 	}
 }
+
+// TestSSHPartialSuccess covers authentication in several steps. A callback
+// that returns ssh.PartialSuccessError replaces the callbacks of the server,
+// and the replacements have to be held to the profile as well.
+func TestSSHPartialSuccess(t *testing.T) {
+	hostKey := newSSHSigner(t, p384)
+	first := newSSHSigner(t, p384)
+
+	// weakSigner returns an RSA 2048 key that signs with rsa-sha2-512, the
+	// one RSA algorithm the server accepts.
+	weakSigner := func(t *testing.T) ssh.Signer {
+		t.Helper()
+		signer, err := ssh.NewSignerWithAlgorithms(newSSHSigner(t, rsa2048).(ssh.AlgorithmSigner), []string{ssh.KeyAlgoRSASHA512})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return signer
+	}
+	// then returns an authorization callback that accepts the first key and
+	// asks for the given next step.
+	then := func(next ssh.ServerAuthCallbacks) func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
+		return func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if !bytes.Equal(key.Marshal(), first.PublicKey().Marshal()) {
+				return nil, errors.New("unknown key")
+			}
+			return nil, &ssh.PartialSuccessError{Next: next}
+		}
+	}
+	// anyKeyExcept accepts every key but the one that already logged in, and
+	// records what it was asked about.
+	anyKeyExcept := func(used ssh.PublicKey, seen *[]string) func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
+		return func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if bytes.Equal(key.Marshal(), used.Marshal()) {
+				return nil, errors.New("key already used")
+			}
+			*seen = append(*seen, key.Type())
+			return nil, nil
+		}
+	}
+	run := func(t *testing.T, authorize func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error), auth ...ssh.AuthMethod) error {
+		t.Helper()
+		server, err := cnsa.Transitional.SSHServerConfig([]ssh.Signer{hostKey}, authorize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := cnsa.Transitional.SSHClientConfig("alice", ssh.FixedHostKey(hostKey.PublicKey()), auth...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, cliErr := sshHandshake(t, server, client)
+		return cliErr
+	}
+
+	t.Run("second key that meets the profile", func(t *testing.T) {
+		var seen []string
+		second := newSSHSigner(t, p384)
+		err := run(t, then(ssh.ServerAuthCallbacks{PublicKeyCallback: anyKeyExcept(first.PublicKey(), &seen)}),
+			ssh.PublicKeys(first, second))
+		if err != nil {
+			t.Fatalf("handshake failed: %v", err)
+		}
+		if len(seen) == 0 {
+			t.Error("the second callback was never called")
+		}
+	})
+
+	t.Run("second key that does not", func(t *testing.T) {
+		var seen []string
+		err := run(t, then(ssh.ServerAuthCallbacks{PublicKeyCallback: anyKeyExcept(first.PublicKey(), &seen)}),
+			ssh.PublicKeys(first, weakSigner(t)))
+		wantErr(t, "client handshake", err, "unable to authenticate")
+		if len(seen) != 0 {
+			t.Errorf("the second callback was asked about %v", seen)
+		}
+	})
+
+	t.Run("password", func(t *testing.T) {
+		password := func(_ ssh.ConnMetadata, pw []byte) (*ssh.Permissions, error) {
+			if string(pw) != "correct horse" {
+				return nil, errors.New("wrong password")
+			}
+			return nil, nil
+		}
+		err := run(t, then(ssh.ServerAuthCallbacks{PasswordCallback: password}),
+			ssh.PublicKeys(first), ssh.Password("correct horse"))
+		if err != nil {
+			t.Fatalf("handshake failed: %v", err)
+		}
+	})
+
+	t.Run("key after a password", func(t *testing.T) {
+		var seen []string
+		password := func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) {
+			return nil, &ssh.PartialSuccessError{Next: ssh.ServerAuthCallbacks{
+				PublicKeyCallback: anyKeyExcept(first.PublicKey(), &seen),
+			}}
+		}
+		err := run(t, then(ssh.ServerAuthCallbacks{PasswordCallback: password}),
+			ssh.PublicKeys(first, weakSigner(t)), ssh.Password("correct horse"))
+		wantErr(t, "client handshake", err, "unable to authenticate")
+		if len(seen) != 0 {
+			t.Errorf("the third callback was asked about %v", seen)
+		}
+	})
+
+	t.Run("keyboard-interactive", func(t *testing.T) {
+		var asked bool
+		next := ssh.ServerAuthCallbacks{
+			KeyboardInteractiveCallback: func(ssh.ConnMetadata, ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+				asked = true
+				return nil, nil
+			},
+		}
+		err := run(t, then(next), ssh.PublicKeys(first),
+			ssh.KeyboardInteractive(func(string, string, []string, []bool) ([]string, error) { return nil, nil }))
+		wantErr(t, "client handshake", err, "unable to authenticate")
+		if asked {
+			t.Error("the keyboard-interactive callback ran")
+		}
+	})
+}

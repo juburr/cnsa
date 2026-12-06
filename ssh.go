@@ -2,7 +2,6 @@ package cnsa
 
 import (
 	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rsa"
 	"errors"
@@ -76,8 +75,8 @@ func (p Profile) CheckSSHPublicKey(key ssh.PublicKey) error {
 			return fmt.Errorf("cnsa: SSH public key is %v, not ML-DSA-87", pub.Parameters())
 		}
 	case *ecdsa.PublicKey:
-		if pub.Curve != elliptic.P384() {
-			return fmt.Errorf("cnsa: SSH ECDSA public key is on curve %s, not P-384", pub.Curve.Params().Name)
+		if err := checkECDSAPublicKey(pub); err != nil {
+			return fmt.Errorf("cnsa: SSH public key: %w", err)
 		}
 	case *rsa.PublicKey:
 		if err := checkRSAPublicKey(pub); err != nil {
@@ -113,11 +112,17 @@ func (p Profile) SSHSigner(signer ssh.Signer) (ssh.Signer, error) {
 
 // SSHServerConfig returns a server configuration restricted to the profile.
 //
-// At least one host key is required. Users can only authenticate with a
-// public key: authorize is called for a key that meets the profile and
-// decides whether that key may log in as the connecting user, exactly like
+// At least one host key is required. Users authenticate with a public key:
+// authorize is called for a key that meets the profile and decides whether
+// that key may log in as the connecting user, exactly like
 // [ssh.ServerConfig.PublicKeyCallback]. Keys that do not meet the profile are
 // rejected before authorize is called.
+//
+// authorize can ask for a further step by returning an
+// [ssh.PartialSuccessError]. The steps it names are held to the profile too:
+// further public keys are checked in the same way, a password is allowed, as
+// it is by RFC 9212, and a step that offers keyboard-interactive or GSSAPI
+// authentication fails the attempt.
 //
 // The caller may set other fields of the returned configuration, such as
 // ServerVersion or BannerCallback. Adding a host key directly, or replacing
@@ -136,12 +141,7 @@ func (p Profile) SSHServerConfig(hostKeys []ssh.Signer, authorize func(ssh.ConnM
 	cfg := &ssh.ServerConfig{
 		Config:                  sshTransport(),
 		PublicKeyAuthAlgorithms: sshKeyAlgorithms(),
-		PublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-			if err := p.CheckSSHPublicKey(key); err != nil {
-				return nil, err
-			}
-			return authorize(conn, key)
-		},
+		PublicKeyCallback:       p.sshPublicKeyCallback(authorize),
 	}
 	for i, key := range hostKeys {
 		signer, err := p.SSHSigner(key)
@@ -151,6 +151,45 @@ func (p Profile) SSHServerConfig(hostKeys []ssh.Signer, authorize func(ssh.ConnM
 		cfg.AddHostKey(signer)
 	}
 	return cfg, nil
+}
+
+// sshPublicKeyCallback wraps a server callback so that it only sees keys that
+// meet the profile.
+func (p Profile) sshPublicKeyCallback(authorize func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error)) func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
+	return func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+		if err := p.CheckSSHPublicKey(key); err != nil {
+			return nil, err
+		}
+		perms, err := authorize(conn, key)
+		return perms, p.sshNextStep(err)
+	}
+}
+
+// sshNextStep restricts the error of a server authentication callback. An
+// [ssh.PartialSuccessError] replaces the callbacks of the server with its
+// own, which would otherwise run without the checks of the profile.
+func (p Profile) sshNextStep(err error) error {
+	// A type assertion, as in golang.org/x/crypto/ssh: a wrapped
+	// PartialSuccessError is an ordinary failure there.
+	partial, ok := err.(*ssh.PartialSuccessError)
+	if !ok {
+		return err
+	}
+	next := partial.Next
+	if next.KeyboardInteractiveCallback != nil || next.GSSAPIWithMICConfig != nil {
+		return errors.New("cnsa: the next authentication step offers keyboard-interactive or GSSAPI authentication, and RFC 9212 allows only public keys and passwords")
+	}
+	var restricted ssh.ServerAuthCallbacks
+	if next.PublicKeyCallback != nil {
+		restricted.PublicKeyCallback = p.sshPublicKeyCallback(next.PublicKeyCallback)
+	}
+	if password := next.PasswordCallback; password != nil {
+		restricted.PasswordCallback = func(conn ssh.ConnMetadata, pw []byte) (*ssh.Permissions, error) {
+			perms, err := password(conn, pw)
+			return perms, p.sshNextStep(err)
+		}
+	}
+	return &ssh.PartialSuccessError{Next: restricted}
 }
 
 // SSHClientConfig returns a client configuration restricted to the profile.
