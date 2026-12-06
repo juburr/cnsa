@@ -2,312 +2,243 @@ package cnsa
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/fips140"
-	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"os"
+	"slices"
 )
 
-type tlsOption func(*tls.Config) error
+// TLSConfig returns a copy of base that is restricted to the profile. The
+// result can be used by clients and by servers; base may be nil.
+//
+// The returned configuration:
+//
+//   - negotiates TLS 1.3 only;
+//   - offers only the key exchange groups of the profile: ML-KEM-1024 for
+//     [PostQuantum], and additionally the SecP384r1MLKEM1024 hybrid and ECDH
+//     with P-384 for [Transitional];
+//   - rejects a peer unless one of its verified certificate chains passes
+//     [Profile.CheckChain], before any callback of base sees the chain;
+//   - disables session tickets and resumption, because crypto/tls encrypts
+//     the tickets it issues with AES-128.
+//
+// TLSConfig returns an error if base cannot meet the profile: if a certificate
+// in Certificates or NameToCertificate fails [Profile.CheckTLSCertificate], if
+// InsecureSkipVerify is set, if ClientAuth asks for a client certificate
+// without verifying it, or if EncryptedClientHelloConfigList is set.
+// Certificates supplied later by GetCertificate or GetClientCertificate are
+// checked when they are used, which fails that handshake, and a configuration
+// returned by GetConfigForClient is restricted in the same way as base.
+//
+// Encrypted Client Hello is refused for clients because crypto/tls runs
+// neither VerifyPeerCertificate nor VerifyConnection when a server rejects
+// it, so the certificate that vouches for the server's retry configuration
+// would go unchecked, and because the algorithms that protect the inner
+// ClientHello cannot be restricted.
+//
+// A server only authenticates its clients if base asks for it: set ClientAuth
+// to [tls.RequireAndVerifyClientCert] to require a client certificate.
+//
+// The result has its own copy of the certificates, so later changes to those
+// of base do not affect it; only the private keys are shared. Every other
+// field of base is preserved, including VerifyPeerCertificate and
+// VerifyConnection, which run after the checks above and only for a peer that
+// passed them. Changing the fields listed above on the returned configuration
+// undoes the profile.
+//
+// The callbacks of base are trusted. They run inside the handshake and are
+// handed the certificates that crypto/tls itself goes on to use, which, as
+// crypto/tls documents, they must not modify.
+//
+// TLSConfig cannot remove TLS_AES_128_GCM_SHA256 from the cipher suites that
+// crypto/tls negotiates; see the package documentation.
+func (p Profile) TLSConfig(base *tls.Config) (*tls.Config, error) {
+	if err := p.check(); err != nil {
+		return nil, err
+	}
+	if p == PostQuantum && !mldsaAvailable {
+		return nil, fmt.Errorf("cnsa: the %v profile requires ML-DSA, which v1.0.0 of the Go Cryptographic Module does not include: %w", p, errors.ErrUnsupported)
+	}
 
-// WithX509KeyPair loads a certificate and private key from the specified
-// files and adds them to the TLS configuration.
-func WithX509KeyPair(certFile, keyFile string) tlsOption {
-	return func(cfg *tls.Config) error {
-		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	cfg := &tls.Config{}
+	if base != nil {
+		cfg = base.Clone()
+	}
+
+	if cfg.InsecureSkipVerify {
+		return nil, errors.New("cnsa: InsecureSkipVerify is set, so the server would not be authenticated")
+	}
+	switch cfg.ClientAuth {
+	case tls.NoClientCert, tls.VerifyClientCertIfGiven, tls.RequireAndVerifyClientCert:
+	default:
+		return nil, fmt.Errorf("cnsa: ClientAuth is %v, which accepts client certificates without verifying them", cfg.ClientAuth)
+	}
+	if cfg.EncryptedClientHelloConfigList != nil {
+		return nil, errors.New("cnsa: EncryptedClientHelloConfigList is set, and a server that rejects Encrypted Client Hello would not be checked against the profile")
+	}
+
+	// Clone shares the certificates with base. Copy them, so that a later
+	// change to base cannot put an unchecked certificate into the result.
+	// NameToCertificate is deprecated, but crypto/tls still selects from it
+	// by server name, and its entries need not be in Certificates.
+	certs := make([]tls.Certificate, len(cfg.Certificates))
+	for i := range cfg.Certificates {
+		cert, err := p.copyCertificate(&cfg.Certificates[i])
 		if err != nil {
+			return nil, fmt.Errorf("%w (Certificates[%d])", err, i)
+		}
+		certs[i] = *cert
+	}
+	cfg.Certificates = certs
+	if cfg.NameToCertificate != nil {
+		byName := make(map[string]*tls.Certificate, len(cfg.NameToCertificate))
+		copies := make(map[*tls.Certificate]*tls.Certificate)
+		for name, orig := range cfg.NameToCertificate {
+			cert, ok := copies[orig]
+			if !ok {
+				var err error
+				if cert, err = p.copyCertificate(orig); err != nil {
+					return nil, fmt.Errorf("%w (NameToCertificate[%q])", err, name)
+				}
+				copies[orig] = cert
+			}
+			byName[name] = cert
+		}
+		cfg.NameToCertificate = byName
+	}
+
+	cfg.MinVersion = tls.VersionTLS13
+	cfg.MaxVersion = tls.VersionTLS13
+	cfg.CurvePreferences = p.tlsGroups()
+	cfg.SessionTicketsDisabled = true
+
+	// The callbacks get the same treatment as the certificates above: what
+	// they return is copied, and the copy is what is checked and served.
+	if get := cfg.GetCertificate; get != nil {
+		cfg.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			cert, err := get(hello)
+			if err != nil || cert == nil {
+				return cert, err
+			}
+			return p.copyCertificate(cert)
+		}
+	}
+	if get := cfg.GetClientCertificate; get != nil {
+		cfg.GetClientCertificate = func(req *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			cert, err := get(req)
+			// A certificate without a chain tells crypto/tls to send none.
+			if err != nil || cert == nil || len(cert.Certificate) == 0 {
+				return cert, err
+			}
+			return p.copyCertificate(cert)
+		}
+	}
+	if get := cfg.GetConfigForClient; get != nil {
+		cfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			c, err := get(hello)
+			if err != nil || c == nil {
+				return c, err
+			}
+			return p.TLSConfig(c)
+		}
+	}
+
+	// The peer is checked twice. VerifyPeerCertificate is the first callback
+	// crypto/tls runs after it has verified the chain, so the check there
+	// comes before any code of the application, which is handed the same
+	// certificates and could change them. VerifyConnection also runs on
+	// resumed connections, which skip VerifyPeerCertificate.
+	verifyPeer := cfg.VerifyPeerCertificate
+	cfg.VerifyPeerCertificate = func(rawCerts [][]byte, chains [][]*x509.Certificate) error {
+		if err := p.checkPeer(len(rawCerts) > 0, chains); err != nil {
 			return err
 		}
-
-		if err = ValidateTLSCertificate(&cert); err != nil {
-			return fmt.Errorf("failed to validate server certificate: %w", err)
-		}
-
-		cfg.Certificates = append(cfg.Certificates, cert)
-		return nil
-	}
-}
-
-// WithSessionTicketsEnabled enables session tickets in the TLS configuration.
-// Although th is is not required or recommended by FIPS or CNSA 2.0, it isn't
-// explicitly prohibited, and may be allowed by a specific ATO. We default to
-// disabling session tickets to be conservative and avoid any potential security
-// issues. This optional function can be used to re-enable session tickets.
-func WithSessionTicketsEnabled() tlsOption {
-	return func(cfg *tls.Config) error {
-		cfg.SessionTicketsDisabled = false
-		return nil
-	}
-}
-
-// WithMutualTLS configures the server to require and verify client certificates
-// signed by a CA present in the provided clientCAPool. While not required or
-// discussed in CNSA 2.0, other government standards (e.g., NIST/CMMC) do require
-// mTLS in certain contexts. This function is provided as an optional convenience
-// for those who need it. It is not required for CNSA 2.0 compliance.
-func WithMutualTLS(clientCAPool *x509.CertPool) tlsOption {
-	return func(cfg *tls.Config) error {
-		if clientCAPool == nil {
-			// Require a pool. Using system roots (nil pool) is generally
-			// insecure/undesirable for specific client CA validation.
-			return errors.New("mutual TLS requires a non-nil clientCAPool")
-		}
-		cfg.ClientAuth = tls.RequireAndVerifyClientCert
-		cfg.ClientCAs = clientCAPool
-		return nil
-	}
-}
-
-// WithMutualTLSFromFile configures the server to require and verify client
-// certificates signed by a CA present in the specified clientCAFile (PEM format).
-// This is convenience wrapper around WithMutualTLS that loads the CA file into a
-// CertPool. It is not required for CNSA 2.0 compliance.
-func WithMutualTLSFromFile(clientCAFile string) tlsOption {
-	return func(cfg *tls.Config) error {
-		caCertPEM, err := os.ReadFile(clientCAFile)
-		if err != nil {
-			return fmt.Errorf("failed to read client CA file %q: %w", clientCAFile, err)
-		}
-
-		clientCAPool := x509.NewCertPool()
-		if ok := clientCAPool.AppendCertsFromPEM(caCertPEM); !ok {
-			return fmt.Errorf("failed to append client CA certs from %q", clientCAFile)
-		}
-
-		// Delegate to the other function's logic or set directly
-		cfg.ClientAuth = tls.RequireAndVerifyClientCert
-		cfg.ClientCAs = clientCAPool
-		return nil
-	}
-}
-
-// WithRejectAES128 adds a VerifyConnection hook that will reject any TLS 1.3
-// handshake negotiating the AES-128 cipher suite, as it is not allowed by
-// CNSA 2.0, but we have no way to disable it directly in the Go standard library.
-// This is a workaround (or dare I say, dirty hack), and is not clean because it
-// allows the negotiation to complete before severing the connection. I don't
-// recommend using this in production, but offer it merely as a convenience for
-// those who have hard requirements to reject AES-128 cipher suites.
-func WithRejectAES128() tlsOption {
-	return func(cfg *tls.Config) error {
-		// Wrap any existing VerifyConnection to preserve other checks
-		prev := cfg.VerifyConnection
-		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
-			if cs.CipherSuite == tls.TLS_AES_128_GCM_SHA256 {
-				return errors.New("cnsa does not allow TLS_AES_128_GCM_SHA256")
-			}
-			// call previous callback if set
-			if prev != nil {
-				return prev(cs)
-			}
-			return nil
+		if verifyPeer != nil {
+			return verifyPeer(rawCerts, chains)
 		}
 		return nil
 	}
-}
-
-// NewTLSConfig returns a TLS configuration that adheres to CNSA 2.0,
-// keeping only TLS 1.3 with "TLS_AES_256_GCM_SHA384" as the cipher
-// suite with a key exchange of ECDHE with P-384 or RSA with at least
-// 3072 bits.
-func NewTLSConfig(options ...tlsOption) (*tls.Config, error) {
-	if !fips140.Enabled() {
-		// The TLS 1.3 cipher suites are fixed in Go, and cannot simply be
-		// modified through the CipherSuites field, as the field applies to
-		// TLS 1.2 and below. The fixed TLS 1.3 cipher list currently includes
-		// the following three cipher suites:
-		//  - TLS_AES_256_GCM_SHA384
-		//  - TLS_AES_128_GCM_SHA256 (not allowed by CNSA 2.0)
-		//  - TLS_CHACHA20_POLY1305_SHA256 (not allowed by CNSA 2.0)
-		//
-		// We can disable "TLS_CHACHA20_POLY1305_SHA256" by simply enabling
-		// the FIPS 140-3 module. CNSA compliance is about more than just the
-		// TLS configuration anyways, mandating the use of FIPS modules.
-		//
-		// In the future, we can potentially add a way to check for other FIPS
-		// modules (such as dynamically linking into OpenSSL, like in Microsoft's
-		// Go fork or the Red Hat toolchain). For the vast majority of consumers,
-		// the built-in FIPS 140-3 module is easiest, albeit not yet certified
-		// by CMVP.
-		//
-		// Known Issue: The "TLS_AES_128_GCM_SHA256" is allowed by FIPS 140-3
-		// and included in the default Go TLS 1.3 cipher suites. That means we
-		// have no way to disable this one without changes to the Go standard
-		// library.
-		return nil, errors.New("the fips 140-3 mode must be enabled")
-	}
-	cfg := &tls.Config{
-		// TLS 1.3 is required
-		MinVersion: tls.VersionTLS13,
-		MaxVersion: tls.VersionTLS13,
-
-		// The "CipherSuites" field only applies to TLS 1.2 and below. We set
-		// it to an empty list to prevent confusion with the TLS 1.3 cipher list,
-		// but more importantly to reinforce that TLS 1.2 ciphers are not allowed.
-		CipherSuites: []uint16{},
-
-		// FIPS 140-3 mode uses tls.CurveP256, tls.CurveP384, and tls.CurveP521,
-		// but CNSA 2.0 only allows P-384.
-		CurvePreferences: []tls.CurveID{tls.CurveP384},
-
-		// Ensures the strongest supported cipher suite is selected. Less
-		// relevant in TLS 1.3 (where suites are tied to key exchange),
-		// but harmless and good practice.
-		PreferServerCipherSuites: true,
-
-		// Renegotation is explicitly probibited. This should already be the
-		// default for Go servers.
-		Renegotiation: tls.RenegotiateNever,
-
-		// (Optional) Disable session tickets based on accreditation
-		// requirements. Disabling is recommended but not required by FIPS or
-		// CNSA. This can be re-enabled if allowed by a specific ATO.
-		SessionTicketsDisabled: true,
-
-		// Verify peer certificate chain meets all requirements
-		VerifyPeerCertificate: verifyPeerCertificates,
-	}
-
-	// Apply all options to the TLS configuration
-	for _, opt := range options {
-		if err := opt(cfg); err != nil {
-			return nil, err
+	verifyConn := cfg.VerifyConnection
+	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		if err := p.checkPeer(len(cs.PeerCertificates) > 0, cs.VerifiedChains); err != nil {
+			return err
 		}
+		if verifyConn != nil {
+			return verifyConn(cs)
+		}
+		return nil
 	}
 
 	return cfg, nil
 }
 
-// isSelfSigned returns true for all self-signed certificates.
-func isSelfSigned(cert *x509.Certificate) bool {
-	return cert.CheckSignatureFrom(cert) == nil
-}
-
-// isTrustAnchor returns true for the final self-signed root certificate in a chain
-func isTrustAnchor(cert *x509.Certificate) bool {
-	// Basic checks
-	if !cert.IsCA || !isSelfSigned(cert) {
-		return false
+// copyCertificate returns a copy of cert that shares nothing with it but the
+// private key, after checking that the copy meets the profile.
+func (p Profile) copyCertificate(cert *tls.Certificate) (*tls.Certificate, error) {
+	if cert == nil || len(cert.Certificate) == 0 {
+		return nil, errors.New("cnsa: no certificate")
 	}
-
-	// Subject and Issuer should match for self-signed
-	if cert.Subject.String() != cert.Issuer.String() {
-		return false
-	}
-
-	// If extensions are present, they should match
-	if len(cert.SubjectKeyId) > 0 && len(cert.AuthorityKeyId) > 0 {
-		return bytes.Equal(cert.SubjectKeyId, cert.AuthorityKeyId)
-	}
-
-	return true
-}
-
-// validateCertificatePublicKey checks the public key of a certificate and
-// returns an error if it does not meet CNSA 2.0 requirements.
-//
-// RSA keys: 3072+ bits
-// ECDSA keys: P-384 (larger curves like P-521 are not permitted)
-func validateCertificatePublicKey(cert *x509.Certificate) error {
-	switch pub := cert.PublicKey.(type) {
-	case *rsa.PublicKey:
-		bits := pub.N.BitLen()
-		if bits < 3072 {
-			return fmt.Errorf("certificate (%s): RSA key size of %d bits is less than 3072 bits",
-				cert.Subject.CommonName, bits)
-		}
-	case *ecdsa.PublicKey:
-		if pub.Curve != elliptic.P384() {
-			return fmt.Errorf("certificate (%s): ECDSA key curve %s is not P-384", cert.Subject.CommonName, pub.Curve.Params().Name)
-		}
-	default:
-		return fmt.Errorf("certificate (%s): unsupported public key type %T", cert.Subject.CommonName, pub)
-	}
-	return nil
-}
-
-// isValidSignatureAlgorithmID returns true if the signature algorithm ID is compliant
-// with CNSA 2.0 requirements. Only SHA-384 is allowed for all signatures, including
-// RSA and ECDSA signatures. SHA-512 is not allowed for any signature algorithm.
-func isValidSignatureAlgorithmID(alg x509.SignatureAlgorithm) bool {
-	switch alg {
-	case x509.SHA384WithRSA, x509.ECDSAWithSHA384, x509.SHA384WithRSAPSS:
-		return true
-	default:
-		return false
-	}
-}
-
-// verifyPeerCertificates verifies the certificate chain and returns true if
-// the certificate chains meet CNSA 2.0 requirements. Go has already verified
-// the signature itself during chain building, so we are really just checking
-// if the algorithm used to sign the certificate is compliant with CNSA 2.0
-// requirements.
-func verifyPeerCertificates(_ [][]byte, verifiedChains [][]*x509.Certificate) error {
-
-	// Check if the certificate chain is empty
-	if len(verifiedChains) == 0 || len(verifiedChains[0]) == 0 {
-		return errors.New("no verified chains")
-	}
-
-	// Audit every chain and reject on the first violation. For each chain, verify
-	// the entire chain, including root and intermediate CAs. Other similar
-	// libraries and Go code on GitHub will only verify the leaf certificate in
-	// verifiedChains[0][0]. However, NSA's CSfC Key-Management Annex (v2.1)
-	// mandates that all certificates in the chain be verified for high-value
-	// national security systems, per rule KM-10.
-	for cIdx, chain := range verifiedChains {
-		for i, cert := range chain {
-
-			if err := validateCertificatePublicKey(cert); err != nil {
-				return fmt.Errorf("chain %d, cert %d: %w", cIdx, i, err)
-			}
-
-			// Skip signature check for trust anchors (self-signed root certs)
-			if !isTrustAnchor(cert) {
-				if !isValidSignatureAlgorithmID(cert.SignatureAlgorithm) {
-					return fmt.Errorf("chain %d, cert %d (%s): invalid signature algorithm %s",
-						cIdx, i, cert.Subject.CommonName, cert.SignatureAlgorithm)
-				}
-			}
-
-		}
-	}
-
-	return nil
-}
-
-// ValidateX509Certificate checks if an X509 certificate meets CNSA 2.0 requirements
-func ValidateX509Certificate(cert *x509.Certificate) error {
-	if err := validateCertificatePublicKey(cert); err != nil {
-		return err
-	}
-	if !isValidSignatureAlgorithmID(cert.SignatureAlgorithm) {
-		return fmt.Errorf("server certificate (%s) uses invalid signature algorithm %s",
-			cert.Subject.CommonName, cert.SignatureAlgorithm)
-	}
-	return nil
-}
-
-// ValidateTLSCertificate verifies that the actual server certificate
-// loaded by the TLS server meets CNSA 2.0 requirements as well. This is
-// important because the other functions only verify the certificate chain
-// of peer certificates, not the server certificate itself.
-func ValidateTLSCertificate(cert *tls.Certificate) error {
-	if len(cert.Certificate) == 0 {
-		return errors.New("loaded key pair contains no certificate")
-	}
-	leafCert, err := x509.ParseCertificate(cert.Certificate[0])
+	c := *cert
+	c.Certificate = cloneByteSlices(cert.Certificate)
+	c.OCSPStaple = bytes.Clone(cert.OCSPStaple)
+	c.SignedCertificateTimestamps = cloneByteSlices(cert.SignedCertificateTimestamps)
+	c.SupportedSignatureAlgorithms = slices.Clone(cert.SupportedSignatureAlgorithms)
+	// The copy gets a leaf parsed from its own encoding instead of the
+	// caller's, which can be out of date and which the caller can change.
+	leaf, err := p.checkEncodedChain(c.Certificate)
 	if err != nil {
-		return fmt.Errorf("failed to parse leaf certificate: %w", err)
+		return nil, err
 	}
-	if err := ValidateX509Certificate(leafCert); err != nil {
-		return err
+	c.Leaf = leaf
+	return &c, nil
+}
+
+// cloneByteSlices returns a deep copy of s.
+func cloneByteSlices(s [][]byte) [][]byte {
+	if s == nil {
+		return nil
 	}
-	return nil
+	c := make([][]byte, len(s))
+	for i, b := range s {
+		c[i] = bytes.Clone(b)
+	}
+	return c
+}
+
+// tlsGroups returns the key exchange groups of the profile. crypto/tls
+// ignores the order and prefers post-quantum groups on its own.
+func (p Profile) tlsGroups() []tls.CurveID {
+	if p == PostQuantum {
+		return []tls.CurveID{tls.MLKEM1024}
+	}
+	return []tls.CurveID{tls.MLKEM1024, tls.SecP384r1MLKEM1024, tls.CurveP384}
+}
+
+// checkPeer reports whether the peer of a connection authenticated itself
+// with a certificate chain that meets the profile.
+func (p Profile) checkPeer(presented bool, verifiedChains [][]*x509.Certificate) error {
+	if !presented {
+		// A server that did not ask for a client certificate, or that let a
+		// client in without one. A client always receives a certificate
+		// from the server.
+		return nil
+	}
+	if len(verifiedChains) == 0 {
+		return errors.New("cnsa: the peer's certificate was not verified")
+	}
+	// The peer is authenticated by any one valid chain, so one chain that
+	// meets the profile is enough. crypto/tls applies its FIPS 140-3 rules
+	// to chains in the same way.
+	var first error
+	for _, chain := range verifiedChains {
+		err := p.CheckChain(chain)
+		if err == nil {
+			return nil
+		}
+		if first == nil {
+			first = err
+		}
+	}
+	return first
 }
