@@ -2,6 +2,7 @@ package cnsa_test
 
 import (
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
@@ -755,6 +756,11 @@ func TestCheckChain(t *testing.T) {
 	wantErr(t, "nil certificate", cnsa.Transitional.CheckChain([]*x509.Certificate{leaf.Leaf, nil}), "certificate 1 of the chain is nil")
 	wantErr(t, "certificate without a key", cnsa.Transitional.CheckChain([]*x509.Certificate{{}}), "not a CNSA algorithm")
 	wantErr(t, "RSA key without a modulus", cnsa.Transitional.CheckChain([]*x509.Certificate{leaf.Leaf, {PublicKey: &rsa.PublicKey{E: 65537}}}), "RSA modulus is 0 bits")
+	// Keys that x509.ParseCertificate never produces must not panic either.
+	wantErr(t, "nil RSA key", cnsa.Transitional.CheckChain([]*x509.Certificate{leaf.Leaf, {PublicKey: (*rsa.PublicKey)(nil)}}), "RSA public key is nil")
+	wantErr(t, "nil ECDSA key", cnsa.Transitional.CheckChain([]*x509.Certificate{{PublicKey: (*ecdsa.PublicKey)(nil)}}), "ECDSA public key is nil")
+	wantErr(t, "nil ML-DSA key", cnsa.Transitional.CheckChain([]*x509.Certificate{{PublicKey: (*mldsa.PublicKey)(nil)}}), "ML-DSA public key is nil")
+	wantErr(t, "nil ML-DSA key, PostQuantum", cnsa.PostQuantum.CheckChain([]*x509.Certificate{{PublicKey: (*mldsa.PublicKey)(nil)}}), "ML-DSA public key is nil")
 	wantErr(t, "ECDSA key without a curve", cnsa.Transitional.CheckChain([]*x509.Certificate{{PublicKey: &ecdsa.PublicKey{}}}), "not P-384")
 
 	// An RSA key is acceptable for an authority but not for a leaf.
@@ -956,6 +962,34 @@ func TestTLSConfigOwnsCertificates(t *testing.T) {
 		base.Certificates[0].Certificate[0] = weak.Certificate[0]
 		if got := served(t, server); !got.Equal(want) {
 			t.Error("the server presented a different certificate after base changed")
+		}
+	})
+
+	// None of these fields matter to the profile, but the copy is documented
+	// as independent of base.
+	t.Run("staple, timestamps and signature algorithms", func(t *testing.T) {
+		good := root.leaf(t, p384, 0)
+		good.OCSPStaple = []byte("staple")
+		good.SignedCertificateTimestamps = [][]byte{[]byte("timestamp")}
+		good.SupportedSignatureAlgorithms = []tls.SignatureScheme{tls.ECDSAWithP384AndSHA384}
+		base := &tls.Config{Certificates: []tls.Certificate{good}}
+		server := mustTLS(t, cnsa.Transitional, base)
+
+		orig := &base.Certificates[0]
+		orig.OCSPStaple[0] = 'X'
+		orig.SignedCertificateTimestamps[0][0] = 'X'
+		orig.SignedCertificateTimestamps[0] = nil
+		orig.SupportedSignatureAlgorithms[0] = tls.ECDSAWithP256AndSHA256
+
+		got := server.Certificates[0]
+		if string(got.OCSPStaple) != "staple" {
+			t.Errorf("OCSPStaple is %q after base changed", got.OCSPStaple)
+		}
+		if len(got.SignedCertificateTimestamps) != 1 || string(got.SignedCertificateTimestamps[0]) != "timestamp" {
+			t.Errorf("SignedCertificateTimestamps is %q after base changed", got.SignedCertificateTimestamps)
+		}
+		if len(got.SupportedSignatureAlgorithms) != 1 || got.SupportedSignatureAlgorithms[0] != tls.ECDSAWithP384AndSHA384 {
+			t.Errorf("SupportedSignatureAlgorithms is %v after base changed", got.SupportedSignatureAlgorithms)
 		}
 	})
 

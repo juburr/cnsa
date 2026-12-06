@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // TLSConfig returns a copy of base that is restricted to the profile. The
@@ -40,10 +41,15 @@ import (
 // to [tls.RequireAndVerifyClientCert] to require a client certificate.
 //
 // The result has its own copy of the certificates, so later changes to those
-// of base do not affect it. Every other field of base is preserved, including
-// VerifyPeerCertificate and VerifyConnection, which run after the checks
-// above and only for a peer that passed them. Changing the fields listed
-// above on the returned configuration undoes the profile.
+// of base do not affect it; only the private keys are shared. Every other
+// field of base is preserved, including VerifyPeerCertificate and
+// VerifyConnection, which run after the checks above and only for a peer that
+// passed them. Changing the fields listed above on the returned configuration
+// undoes the profile.
+//
+// The callbacks of base are trusted. They run inside the handshake and are
+// handed the certificates that crypto/tls itself goes on to use, which, as
+// crypto/tls documents, they must not modify.
 //
 // TLSConfig cannot remove TLS_AES_128_GCM_SHA256 from the cipher suites that
 // crypto/tls negotiates; see the package documentation.
@@ -167,17 +173,17 @@ func (p Profile) TLSConfig(base *tls.Config) (*tls.Config, error) {
 	return cfg, nil
 }
 
-// copyCertificate returns a copy of cert that shares no certificate data with
-// it, after checking that the copy meets the profile.
+// copyCertificate returns a copy of cert that shares nothing with it but the
+// private key, after checking that the copy meets the profile.
 func (p Profile) copyCertificate(cert *tls.Certificate) (*tls.Certificate, error) {
 	if cert == nil || len(cert.Certificate) == 0 {
 		return nil, errors.New("cnsa: no certificate")
 	}
 	c := *cert
-	c.Certificate = make([][]byte, len(cert.Certificate))
-	for i, der := range cert.Certificate {
-		c.Certificate[i] = bytes.Clone(der)
-	}
+	c.Certificate = cloneByteSlices(cert.Certificate)
+	c.OCSPStaple = bytes.Clone(cert.OCSPStaple)
+	c.SignedCertificateTimestamps = cloneByteSlices(cert.SignedCertificateTimestamps)
+	c.SupportedSignatureAlgorithms = slices.Clone(cert.SupportedSignatureAlgorithms)
 	// The copy gets a leaf parsed from its own encoding instead of the
 	// caller's, which can be out of date and which the caller can change.
 	leaf, err := p.checkEncodedChain(c.Certificate)
@@ -186,6 +192,18 @@ func (p Profile) copyCertificate(cert *tls.Certificate) (*tls.Certificate, error
 	}
 	c.Leaf = leaf
 	return &c, nil
+}
+
+// cloneByteSlices returns a deep copy of s.
+func cloneByteSlices(s [][]byte) [][]byte {
+	if s == nil {
+		return nil
+	}
+	c := make([][]byte, len(s))
+	for i, b := range s {
+		c[i] = bytes.Clone(b)
+	}
+	return c
 }
 
 // tlsGroups returns the key exchange groups of the profile. crypto/tls

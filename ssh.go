@@ -71,8 +71,8 @@ func (p Profile) CheckSSHPublicKey(key ssh.PublicKey) error {
 	}
 	switch pub := cpk.CryptoPublicKey().(type) {
 	case *mldsa.PublicKey:
-		if pub.Parameters() != mldsa.MLDSA87() {
-			return fmt.Errorf("cnsa: SSH public key is %v, not ML-DSA-87", pub.Parameters())
+		if err := checkMLDSAPublicKey(pub); err != nil {
+			return fmt.Errorf("cnsa: SSH public key: %w", err)
 		}
 	case *ecdsa.PublicKey:
 		if err := checkECDSAPublicKey(pub); err != nil {
@@ -125,8 +125,14 @@ func (p Profile) SSHSigner(signer ssh.Signer) (ssh.Signer, error) {
 // authentication fails the attempt.
 //
 // The caller may set other fields of the returned configuration, such as
-// ServerVersion or BannerCallback. Adding a host key directly, or replacing
-// the algorithm lists, undoes the profile.
+// ServerVersion or BannerCallback, but not the ones that decide who gets in.
+// Adding a host key directly, replacing the algorithm lists or
+// PublicKeyCallback, or setting PasswordCallback, KeyboardInteractiveCallback,
+// GSSAPIWithMICConfig, NoClientAuth or NoClientAuthCallback undoes the
+// profile. A VerifiedPublicKeyCallback may be added, but it must not return an
+// [ssh.PartialSuccessError]: golang.org/x/crypto/ssh installs the steps named
+// there as they are, without the checks of the profile. Ask for further steps
+// from authorize instead.
 func (p Profile) SSHServerConfig(hostKeys []ssh.Signer, authorize func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error)) (*ssh.ServerConfig, error) {
 	if err := p.checkSSH(); err != nil {
 		return nil, err

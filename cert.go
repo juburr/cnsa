@@ -17,6 +17,9 @@ import (
 // forbids accepting a signature from any other. The bounds on the exponent
 // are those of RFC 8603; an int cannot reach its upper bound of 2^256.
 func checkRSAPublicKey(pub *rsa.PublicKey) error {
+	if pub == nil {
+		return errors.New("RSA public key is nil")
+	}
 	bits := 0
 	if pub.N != nil {
 		bits = pub.N.BitLen()
@@ -32,6 +35,9 @@ func checkRSAPublicKey(pub *rsa.PublicKey) error {
 
 // checkECDSAPublicKey reports whether an ECDSA public key is on P-384.
 func checkECDSAPublicKey(pub *ecdsa.PublicKey) error {
+	if pub == nil {
+		return errors.New("ECDSA public key is nil")
+	}
 	if pub.Curve == elliptic.P384() {
 		return nil
 	}
@@ -40,6 +46,23 @@ func checkECDSAPublicKey(pub *ecdsa.PublicKey) error {
 		name = "curve " + pub.Curve.Params().Name
 	}
 	return fmt.Errorf("ECDSA public key is on %s, not P-384", name)
+}
+
+// checkMLDSAPublicKey reports whether an ML-DSA public key is an ML-DSA-87
+// key.
+func checkMLDSAPublicKey(pub *mldsa.PublicKey) error {
+	if pub == nil {
+		return errors.New("ML-DSA public key is nil")
+	}
+	if !mldsaAvailable {
+		// No such key can come out of a parser in this build, and its
+		// methods panic.
+		return errors.New("ML-DSA public key, which v1.0.0 of the Go Cryptographic Module does not support")
+	}
+	if params := pub.Parameters(); params != mldsa.MLDSA87() {
+		return fmt.Errorf("ML-DSA public key is %v, not ML-DSA-87", params)
+	}
+	return nil
 }
 
 // CheckChain reports whether a verified certificate chain meets the profile.
@@ -120,8 +143,8 @@ func (p Profile) checkEncodedChain(chain [][]byte) (leaf *x509.Certificate, err 
 func (p Profile) checkPublicKey(cert *x509.Certificate, leaf bool) error {
 	switch pub := cert.PublicKey.(type) {
 	case *mldsa.PublicKey:
-		if pub.Parameters() != mldsa.MLDSA87() {
-			return certErrorf(cert, "public key is %v, not ML-DSA-87", pub.Parameters())
+		if err := checkMLDSAPublicKey(pub); err != nil {
+			return certErrorf(cert, "%v", err)
 		}
 		return nil
 	case *ecdsa.PublicKey:
